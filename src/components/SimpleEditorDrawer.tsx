@@ -8,6 +8,7 @@ import {
   ImagePlus,
   LogOut,
   Music,
+  PanelLeft,
   RotateCcw,
   Trash2,
   X,
@@ -48,6 +49,10 @@ interface SimpleEditorDrawerProps {
   ownerEmail?: string | null;
   saveStatus?: 'idle' | 'saving' | 'saved' | 'error';
   saveError?: string | null;
+  activeLetterId: string;
+  shareUrl: string;
+  onToggleLettersSidebar?: () => void;
+  isLettersSidebarOpen?: boolean;
 }
 
 const ATMOSPHERE_OPTIONS: { id: AnimationTheme; label: string }[] = [
@@ -80,10 +85,14 @@ export const SimpleEditorDrawer: React.FC<SimpleEditorDrawerProps> = ({
   ownerEmail,
   saveStatus = 'idle',
   saveError,
+  activeLetterId,
+  shareUrl,
+  onToggleLettersSidebar,
+  isLettersSidebarOpen = false,
 }) => {
   const [copiedLink, setCopiedLink] = useState(false);
+  const [confirmingReset, setConfirmingReset] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
-  const shareUrl = `${window.location.origin}${window.location.pathname}`;
 
   const photoInputRef = useRef<HTMLInputElement | null>(null);
   const songInputRef = useRef<HTMLInputElement | null>(null);
@@ -182,27 +191,47 @@ export const SimpleEditorDrawer: React.FC<SimpleEditorDrawerProps> = ({
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
-        <div className="px-6 py-5 border-b border-[#1C1917]/10 flex items-center justify-between bg-white">
-          <div>
-            <h2 className="font-display text-xl font-semibold">Edit Birthday Letter</h2>
-            <p className="text-xs text-[#78716C] mt-0.5">
+        <div className="px-6 py-5 border-b border-[#1C1917]/10 flex items-center justify-between gap-2 bg-white">
+          <div className="min-w-0">
+            <h2 className="font-display text-xl font-semibold truncate">
+              {config.recipientName ? `For ${config.recipientName}` : 'Edit Birthday Letter'}
+            </h2>
+            <p className="text-[11px] text-[#78716C] mt-0.5 truncate">
               {saveStatus === 'saving'
                 ? 'Saving changes…'
                 : saveStatus === 'saved'
-                  ? 'Saved online — live for your friend.'
+                  ? `Saved online · ?letter=${activeLetterId}`
                   : saveStatus === 'error'
                     ? saveError || 'Could not save to cloud. Please try again.'
-                    : 'Only you can edit. Anyone with the link can open it.'}
+                    : `Unique link: ?letter=${activeLetterId}`}
             </p>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Close editor"
-            className="inline-flex items-center justify-center w-9 h-9 rounded-lg text-[#78716C] hover:text-[#1C1917] hover:bg-[#F3F1EC] cursor-pointer"
-          >
-            <X className="w-5 h-5" />
-          </button>
+          <div className="flex items-center gap-1 shrink-0">
+            {onToggleLettersSidebar && (
+              <button
+                type="button"
+                onClick={onToggleLettersSidebar}
+                aria-label={isLettersSidebarOpen ? 'Hide letters sidebar' : 'Show letters sidebar'}
+                title={isLettersSidebarOpen ? 'Hide letters sidebar' : 'All letters'}
+                className={`inline-flex items-center gap-1 px-2.5 h-9 rounded-lg text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                  isLettersSidebarOpen
+                    ? 'bg-[#1C1917] text-white'
+                    : 'text-[#57534E] hover:text-[#1C1917] hover:bg-[#F3F1EC]'
+                }`}
+              >
+                <PanelLeft className="w-3.5 h-3.5" />
+                <span>Letters</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close editor"
+              className="inline-flex items-center justify-center w-9 h-9 rounded-lg text-[#78716C] hover:text-[#1C1917] hover:bg-[#F3F1EC] cursor-pointer"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
         </div>
 
         {/* 3 Clean Tabs */}
@@ -649,7 +678,7 @@ export const SimpleEditorDrawer: React.FC<SimpleEditorDrawerProps> = ({
               <div className="pt-4 border-t border-[#1C1917]/10 space-y-2.5">
                 <label className="block">
                   <span className="block text-[11px] font-medium text-[#57534E] mb-1">
-                    Direct Link for Her (No Sign-In Needed)
+                    Unique Link for {config.recipientName || 'This Friend'} (No Sign-In Needed)
                   </span>
                   <input
                     type="text"
@@ -666,7 +695,9 @@ export const SimpleEditorDrawer: React.FC<SimpleEditorDrawerProps> = ({
                   className="w-full py-2.5 px-4 rounded-lg bg-[#C83E4D] hover:bg-[#AE303E] text-white text-sm font-medium flex items-center justify-center gap-2 transition-colors cursor-pointer"
                 >
                   {copiedLink ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
-                  {copiedLink ? 'Shareable Link Copied' : 'Copy Link to Send Her'}
+                  {copiedLink
+                    ? 'Unique Link Copied'
+                    : `Copy Link for ${config.recipientName || 'Her'}`}
                 </button>
 
                 <div className="grid grid-cols-2 gap-2.5">
@@ -695,16 +726,41 @@ export const SimpleEditorDrawer: React.FC<SimpleEditorDrawerProps> = ({
                   </button>
                 </div>
 
-                <button
-                  type="button"
-                  onClick={() => {
-                    onResetDefaults();
-                    flashNotice('Reset to sample birthday letter.');
-                  }}
-                  className="pt-2 text-xs text-[#78716C] hover:text-[#C83E4D] cursor-pointer"
-                >
-                  Reset to sample letter
-                </button>
+                {!confirmingReset ? (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmingReset(true)}
+                    className="pt-2 text-xs text-[#78716C] hover:text-[#C83E4D] cursor-pointer"
+                  >
+                    Reset to sample letter
+                  </button>
+                ) : (
+                  <div className="pt-2 flex items-center justify-between gap-2 text-xs">
+                    <span className="text-[#C83E4D] font-medium">
+                      Replace this letter with sample text?
+                    </span>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => setConfirmingReset(false)}
+                        className="px-2.5 py-1 rounded-md border border-[#1C1917]/15 bg-white text-[#57534E] hover:bg-[#F3F1EC] cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setConfirmingReset(false);
+                          onResetDefaults();
+                          flashNotice('Reset to sample birthday letter.');
+                        }}
+                        className="px-2.5 py-1 rounded-md bg-[#C83E4D] hover:bg-[#AE303E] text-white font-medium cursor-pointer"
+                      >
+                        Reset
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
             </div>
           )}

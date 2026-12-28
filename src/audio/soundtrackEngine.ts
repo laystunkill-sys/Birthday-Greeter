@@ -608,6 +608,7 @@ class SoundtrackEngine {
     }
 
     const el = this.ensureCustomAudioEl(this.customAudioUrl);
+    el.muted = false;
     el.volume = this.muted ? 0 : this.volume;
     this.usingCustomBufferFallback = false;
 
@@ -649,6 +650,12 @@ class SoundtrackEngine {
    * Unlocks BOTH Web Audio and HTMLAudioElement inside a direct user tap/click gesture.
    * Safe to call BEFORE the cloud song finishes downloading!
    */
+  public startFromUserGesture(): boolean {
+    this.wantPlaying = true;
+    this.autoplayBlocked = false;
+    return this.unlock();
+  }
+
   public unlock(): boolean {
     if (!this.wantPlaying && !this.autoplayBlocked) {
       return false;
@@ -664,6 +671,7 @@ class SoundtrackEngine {
     if (this.trackId === 'custom') {
       if (this.customAudioUrl) {
         this.wantPlaying = true;
+        this.playGeneration += 1;
         this.playCustomElementNow(this.playGeneration);
         return true;
       }
@@ -672,13 +680,17 @@ class SoundtrackEngine {
         if (!el.src) {
           el.src = SILENT_WAV_DATA_URL;
         }
+        el.muted = false;
         el.volume = 0;
         const p = el.play();
         if (p && typeof p.then === 'function') {
           p.then(() => {
-            el.pause();
-            el.volume = this.muted ? 0 : this.volume;
             this.customElementUnlocked = true;
+            // CRITICAL: Never pause if the real cloud song arrived while the silent prime was resolving!
+            if (!this.customAudioUrl) {
+              el.pause();
+              el.volume = this.muted ? 0 : this.volume;
+            }
           }).catch(() => {
             // Will retry on next user gesture
           });
@@ -813,6 +825,23 @@ class SoundtrackEngine {
     }).catch(() => {});
     this.setCustomAudioUrl(url, true);
     return file.name;
+  }
+
+  public clearCustomAudio() {
+    this.stopCustomAudio();
+    this.stopBufferSource();
+    this.stopSynthScheduler();
+    if (this.customAudioUrl && this.customAudioUrl.startsWith('blob:')) {
+      URL.revokeObjectURL(this.customAudioUrl);
+    }
+    this.customAudioUrl = null;
+    this.customRawBuffer = null;
+    this.customAudioBuffer = null;
+    this.usingCustomBufferFallback = false;
+    if (this.customAudioEl) {
+      this.customAudioEl.removeAttribute('src');
+    }
+    this.notify();
   }
 
   public hasCustomAudio(): boolean {

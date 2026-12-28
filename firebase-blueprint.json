@@ -244,6 +244,54 @@
         }
       },
       "required": ["ownerId", "mimeType", "dataUrl", "createdAt"]
+    },
+    "OwnerLetterIndex": {
+      "title": "OwnerLetterIndex",
+      "description": "Private owner-only index entry summarizing each created birthday letter and its unique ID.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "letterId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "recipientName": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "birthdayDate": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "letterTitle": {
+          "type": "string",
+          "maxLength": 140
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "letterId",
+        "recipientName",
+        "birthdayDate",
+        "letterTitle",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -266,6 +314,10 @@
     "/keepsakes/{keepsakeId}/photos/{photoId}": {
       "schema": { "$ref": "#/entities/PhotoDoc" },
       "description": "Compressed uploaded slideshow photo data URLs; readable by exact ID; writes strictly limited to the verified owner."
+    },
+    "/ownerIndexes/{ownerUid}/letters/{letterId}": {
+      "schema": { "$ref": "#/entities/OwnerLetterIndex" },
+      "description": "Private index of all letters created by the verified owner; strictly inaccessible to receivers or other accounts."
     }
   }
 }

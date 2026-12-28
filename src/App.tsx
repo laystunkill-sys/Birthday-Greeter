@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { onAuthStateChanged, signOut, User } from 'firebase/auth';
-import { Lock, LogOut, PencilLine } from 'lucide-react';
+import { Lock, LogOut, PanelLeft, PencilLine } from 'lucide-react';
 import {
   clearSavedConfig,
   compressImageFile,
@@ -22,26 +22,63 @@ import {
   SimpleEditorDrawer,
   SimpleEditorTab,
 } from './components/SimpleEditorDrawer';
+import { LettersSidebar } from './components/LettersSidebar';
 import { CakeBlowModal } from './components/CakeBlowModal';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { OwnerSignInModal } from './components/OwnerSignInModal';
 import { auth, OWNER_EMAIL } from './firebase/config';
-import { loadPublicKeepsake, saveOwnerKeepsake } from './firebase/keepsakeService';
+import {
+  buildLetterShareUrl,
+  DEFAULT_KEEPSAKE_ID,
+  deleteOwnerKeepsake,
+  deleteOwnerLetterIndex,
+  generateUniqueLetterId,
+  getInitialKeepsakeIdFromUrl,
+  listOwnerLetters,
+  loadPublicKeepsake,
+  OwnerLetterSummary,
+  saveOwnerKeepsake,
+  upsertOwnerLetterIndex,
+} from './firebase/keepsakeService';
 import {
   checkCloudAudioMeta,
+  deleteCustomAudioFromCloud,
   loadCustomAudioFromCloud,
   uploadCustomAudioToCloud,
 } from './firebase/audioService';
 import {
+  deleteAllPhotosFromCloud,
   loadCloudPhotos,
   MAX_CLOUD_PHOTOS,
   savePhotoManifestToCloud,
   syncLocalDataPhotosToCloud,
   uploadPhotoToCloud,
 } from './firebase/photoService';
+import {
+  deleteCachedLetterAssets,
+  getCachedAudio,
+  getCachedLetter,
+  getCachedPhotos,
+  setCachedLetter,
+} from './utils/letterCache';
+import {
+  fetchCachedSummaryFromServer,
+  getServerAudioStreamUrl,
+  invalidateServerKeepsakeCache,
+  resolvePhotoMemoriesFromServer,
+} from './firebase/keepsakeCacheClient';
+
+function isQuotaError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  const msg = err.message.toLowerCase();
+  return msg.includes('quota') || msg.includes('resource-exhausted');
+}
 
 function formatFriendlyError(err: unknown, fallback: string): string {
   if (!(err instanceof Error)) return fallback;
+  if (isQuotaError(err)) {
+    return 'Daily cloud limit reached — nothing was deleted. Please try again after it resets.';
+  }
   try {
     const parsed = JSON.parse(err.message) as { error?: string };
     if (parsed && typeof parsed.error === 'string' && parsed.error.length > 0) {
@@ -53,9 +90,25 @@ function formatFriendlyError(err: unknown, fallback: string): string {
   return err.message || fallback;
 }
 
+function replaceLetterQueryParam(letterId: string): void {
+  if (typeof window === 'undefined') return;
+  const nextUrl = `${window.location.pathname}?letter=${encodeURIComponent(letterId)}`;
+  window.history.replaceState(null, '', nextUrl);
+}
+
 const KeepsakeApp: React.FC = () => {
-  const [config, setConfig] = useState<BirthdayConfig>(() => loadSavedConfig());
+  const [activeLetterId, setActiveLetterId] = useState<string>(() =>
+    getInitialKeepsakeIdFromUrl()
+  );
+  const [config, setConfig] = useState<BirthdayConfig>(() => {
+    const initialId = getInitialKeepsakeIdFromUrl();
+    return initialId === DEFAULT_KEEPSAKE_ID
+      ? loadSavedConfig()
+      : { ...DEFAULT_BIRTHDAY_CONFIG, memories: [] };
+  });
   const [cloudLoaded, setCloudLoaded] = useState(false);
+  const [cloudLoadError, setCloudLoadError] = useState<string | null>(null);
+  const [hasDisplayableLetter, setHasDisplayableLetter] = useState(true);
   const [existsInCloud, setExistsInCloud] = useState(false);
   const [photoMetaExistsInCloud, setPhotoMetaExistsInCloud] = useState(false);
   const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
@@ -70,11 +123,19 @@ const KeepsakeApp: React.FC = () => {
   const cloudPhotoIdsRef = useRef<string[]>([]);
   const autoPhotoSyncAttemptedRef = useRef(false);
   const initialPlayDoneRef = useRef(false);
+  const activeLetterIdRef = useRef(activeLetterId);
+  const loadRequestRef = useRef(0);
 
   // Auth state (receiver never needs to sign in!)
   const [user, setUser] = useState<User | null>(null);
   const [signInModalOpen, setSignInModalOpen] = useState(false);
   const isOwner = Boolean(user && user.emailVerified && user.email === OWNER_EMAIL);
+
+  // Owner multi-letter sidebar state
+  const [ownerLetters, setOwnerLetters] = useState<OwnerLetterSummary[]>([]);
+  const [lettersLoading, setLettersLoading] = useState(false);
+  const [creatingLetter, setCreatingLetter] = useState(false);
+  const [sidebarOpen, setSidebarOpen] = useState(false);
 
   const [activeSlideIndex, setActiveSlideIndex] = useState(0);
   const [isSlideshowPlaying, setIsSlideshowPlaying] = useState(true);
@@ -93,126 +154,455 @@ const KeepsakeApp: React.FC = () => {
   const [burstRequest, setBurstRequest] = useState<CelebrationBurstRequest | null>(null);
   const [audioState, setAudioState] = useState(() => soundtrackEngine.getState());
 
+  useEffect(() => {
+    activeLetterIdRef.current = activeLetterId;
+  }, [activeLetterId]);
+
   // Subscribe to Firebase Auth changes (never blocks the receiver)
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, (currentUser) => {
       setUser(currentUser);
       if (!(currentUser && currentUser.emailVerified && currentUser.email === OWNER_EMAIL)) {
         setEditorOpen(false);
+        setSidebarOpen(false);
+        setOwnerLetters([]);
       }
     });
     return unsubscribe;
   }, []);
 
-  // Load the live published greeting, uploaded photos, and custom song from Firestore
-  useEffect(() => {
-    // Strip any legacy #wish=... hash so the live cloud greeting, photos, and song always load!
-    if (typeof window !== 'undefined' && window.location.hash.startsWith('#wish=')) {
-      window.history.replaceState(null, '', window.location.pathname);
+  // Load any specific letter (text, photos, custom audio) cleanly with IndexedDB cache & zero duplicate reads
+  const loadLetterById = useCallback(async (letterId: string, clearPreviousAudio: boolean) => {
+    loadRequestRef.current += 1;
+    const reqId = loadRequestRef.current;
+
+    dirtyRef.current = false;
+    photoDirtyRef.current = false;
+    autoPhotoSyncAttemptedRef.current = false;
+    cloudPhotoIdsRef.current = [];
+
+    setCloudLoaded(false);
+    setCloudLoadError(null);
+    setExistsInCloud(false);
+    setPhotoMetaExistsInCloud(false);
+    setCloudPhotoCount(0);
+    setCloudSongName(null);
+    setPhotoSyncError(null);
+    setSaveError(null);
+    setPhotoUploadStatus(null);
+    setSongUploadStatus(null);
+    setSaveStatus('idle');
+    setActiveSlideIndex(0);
+
+    if (clearPreviousAudio) {
+      soundtrackEngine.clearCustomAudio();
     }
 
-    let active = true;
-    Promise.all([
-      loadPublicKeepsake(),
-      loadCloudPhotos().catch((err: unknown) => {
-        console.error('Could not load cloud photos:', err);
-        return { exists: false, memories: null, cloudIds: [] };
-      }),
-      checkCloudAudioMeta(),
-    ])
-      .then(async ([result, photoResult, audioMeta]) => {
-        if (!active) return;
-        setExistsInCloud(result.exists);
-        const cloudData = result.data;
+    // Read local IndexedDB cache immediately so repeat visits & quota hiccups never show sample "Maya"
+    const [cachedLetter, cachedPhotos, cachedAudio] = await Promise.all([
+      getCachedLetter(letterId),
+      getCachedPhotos(letterId),
+      getCachedAudio(letterId),
+    ]);
+    if (reqId !== loadRequestRef.current) return;
 
-        if (audioMeta) {
-          setCloudSongName(audioMeta.fileName);
-        }
+    const cachedMemories =
+      cachedPhotos && cachedPhotos.memories.length > 0 ? cachedPhotos.memories : null;
 
-        if (photoResult.exists) {
+    if (cachedLetter?.exists && cachedLetter.data) {
+      setConfig((prev) => ({
+        ...(letterId === DEFAULT_KEEPSAKE_ID ? prev : DEFAULT_BIRTHDAY_CONFIG),
+        ...cachedLetter.data,
+        ...(cachedAudio ? { customSongName: cachedAudio.fileName } : {}),
+        memories: cachedMemories ?? (letterId === DEFAULT_KEEPSAKE_ID ? prev.memories : DEFAULT_BIRTHDAY_CONFIG.memories),
+      }));
+      setHasDisplayableLetter(true);
+    }
+
+    try {
+      // 1. Try the server read-through cache first (0 Firestore reads on cache hits!)
+      const serverRes = await fetchCachedSummaryFromServer(letterId);
+      if (reqId !== loadRequestRef.current) return;
+
+      if (serverRes.ok) {
+        const { payload } = serverRes;
+        setExistsInCloud(payload.exists);
+        setCloudLoadError(null);
+        setHasDisplayableLetter(true);
+        void setCachedLetter(letterId, payload.exists, payload.data);
+
+        let resolvedMemories: MemorySlide[] | null = cachedMemories;
+        if (payload.photoMeta.exists) {
           setPhotoMetaExistsInCloud(true);
-          cloudPhotoIdsRef.current = photoResult.cloudIds;
-          setCloudPhotoCount(photoResult.cloudIds.length);
+          const photoRes = await resolvePhotoMemoriesFromServer(letterId, payload.photoMeta.items);
+          if (reqId !== loadRequestRef.current) return;
+          cloudPhotoIdsRef.current = photoRes.cloudIds;
+          setCloudPhotoCount(photoRes.cloudIds.length);
+          if (photoRes.memories.length > 0) {
+            resolvedMemories = photoRes.memories;
+          }
+        } else if (cachedPhotos && cachedPhotos.cloudIds.length > 0) {
+          cloudPhotoIdsRef.current = cachedPhotos.cloudIds;
+          setCloudPhotoCount(cachedPhotos.cloudIds.length);
         }
-        const cloudMemories =
-          photoResult.exists && photoResult.memories && photoResult.memories.length > 0
-            ? photoResult.memories
-            : null;
 
-        const shouldLoadCustomAudio =
+        const baseFallback: BirthdayConfig =
+          letterId === DEFAULT_KEEPSAKE_ID
+            ? loadSavedConfig()
+            : { ...DEFAULT_BIRTHDAY_CONFIG };
+
+        const cloudData = payload.data;
+        const audioMeta = payload.audioMeta;
+        const wantsCustomAudio =
           cloudData?.selectedSongId === 'custom' ||
           (!cloudData && Boolean(audioMeta));
 
-        if (shouldLoadCustomAudio) {
+        if (wantsCustomAudio && audioMeta) {
           soundtrackEngine.setTrack('custom');
+          setCloudSongName(audioMeta.fileName);
           setConfig((prev) => ({
-            ...prev,
+            ...(letterId === DEFAULT_KEEPSAKE_ID ? prev : baseFallback),
             ...(cloudData || {}),
             selectedSongId: 'custom',
-            ...(audioMeta ? { customSongName: audioMeta.fileName } : {}),
-            ...(cloudMemories ? { memories: cloudMemories } : {}),
+            customSongName: audioMeta.fileName,
+            memories:
+              resolvedMemories ??
+              (letterId === DEFAULT_KEEPSAKE_ID ? prev.memories : baseFallback.memories),
           }));
-          if (cloudMemories) {
-            setActiveSlideIndex((prev) => (prev >= cloudMemories.length ? 0 : prev));
-          }
+          if (resolvedMemories) setActiveSlideIndex(0);
           setCloudLoaded(true);
 
-          // Fetch the owner's uploaded song from Firestore chunks so ANY phone/receiver hears it!
-          try {
-            const cloudAudio = await loadCustomAudioFromCloud();
-            if (!active) return;
-            if (cloudAudio) {
-              setCloudSongName(cloudAudio.fileName);
-              setConfig((prev) => ({
-                ...prev,
-                selectedSongId: 'custom',
-                customSongName: cloudAudio.fileName,
-              }));
-              soundtrackEngine.setCustomAudioUrl(
-                cloudAudio.url,
-                true,
-                cloudAudio.buffer
-              );
-            } else {
-              // No cloud audio uploaded yet — fall back gracefully to piano
-              setCloudSongName(null);
-              setConfig((prev) => ({ ...prev, selectedSongId: 'happy-birthday-piano' }));
-              soundtrackEngine.setTrack('happy-birthday-piano');
-              soundtrackEngine.play();
-            }
-          } catch (err) {
-            console.error('Could not load uploaded audio:', err);
-            if (!active) return;
-            soundtrackEngine.setTrack('happy-birthday-piano');
-            soundtrackEngine.play();
-          }
+          const streamUrl = getServerAudioStreamUrl(letterId, audioMeta.uploadId);
+          const matchingBuffer =
+            cachedAudio && cachedAudio.uploadId === audioMeta.uploadId
+              ? cachedAudio.buffer.slice(0)
+              : undefined;
+          soundtrackEngine.setCustomAudioUrl(streamUrl, true, matchingBuffer);
           return;
         }
 
-        if (cloudData || cloudMemories) {
-          setConfig((prev) => ({
-            ...prev,
+        const nextSongId: SongPresetId =
+          cloudData?.selectedSongId ?? baseFallback.selectedSongId ?? 'happy-birthday-piano';
+        if (cloudData || resolvedMemories) {
+          setConfig({
+            ...baseFallback,
             ...(cloudData || {}),
-            ...(cloudMemories ? { memories: cloudMemories } : {}),
-          }));
-          if (cloudMemories) {
-            setActiveSlideIndex((prev) => (prev >= cloudMemories.length ? 0 : prev));
-          }
+            selectedSongId: nextSongId === 'custom' ? 'happy-birthday-piano' : nextSongId,
+            customSongName: '',
+            memories: resolvedMemories ?? baseFallback.memories,
+          });
+          if (resolvedMemories) setActiveSlideIndex(0);
+        } else {
+          setConfig({ ...baseFallback, customSongName: '' });
+        }
+        soundtrackEngine.setTrack(nextSongId === 'custom' ? 'happy-birthday-piano' : nextSongId);
+        if (initialPlayDoneRef.current) {
+          soundtrackEngine.play();
         }
         setCloudLoaded(true);
+        return;
+      }
+
+      if (serverRes.isQuota) {
+        throw new Error('Quota limit exceeded (resource-exhausted).');
+      }
+
+      // 2. Fallback to direct Firestore if server cache route isn't available
+      const [result, photoResult] = await Promise.all([
+        loadPublicKeepsake(letterId),
+        loadCloudPhotos(letterId).catch((err: unknown) => {
+          console.error('Could not load cloud photos:', err);
+          return { exists: false, memories: null, cloudIds: [] };
+        }),
+      ]);
+
+      if (reqId !== loadRequestRef.current) return;
+
+      setExistsInCloud(result.exists);
+      setCloudLoadError(null);
+      setHasDisplayableLetter(true);
+      const cloudData = result.data;
+
+      // Save real letter snapshot locally for offline / quota resilience
+      void setCachedLetter(letterId, result.exists, cloudData);
+
+      if (photoResult.exists) {
+        setPhotoMetaExistsInCloud(true);
+        cloudPhotoIdsRef.current = photoResult.cloudIds;
+        setCloudPhotoCount(photoResult.cloudIds.length);
+      } else if (cachedPhotos && cachedPhotos.cloudIds.length > 0) {
+        cloudPhotoIdsRef.current = cachedPhotos.cloudIds;
+        setCloudPhotoCount(cachedPhotos.cloudIds.length);
+      }
+
+      const cloudMemories =
+        photoResult.exists && photoResult.memories && photoResult.memories.length > 0
+          ? photoResult.memories
+          : cachedMemories;
+
+      const baseFallback: BirthdayConfig =
+        letterId === DEFAULT_KEEPSAKE_ID
+          ? loadSavedConfig()
+          : { ...DEFAULT_BIRTHDAY_CONFIG };
+
+      const wantsCustomAudio =
+        cloudData?.selectedSongId === 'custom' ||
+        (!cloudData && Boolean(cachedAudio));
+
+      if (wantsCustomAudio) {
+        soundtrackEngine.setTrack('custom');
+        setConfig((prev) => ({
+          ...(letterId === DEFAULT_KEEPSAKE_ID ? prev : baseFallback),
+          ...(cloudData || {}),
+          selectedSongId: 'custom',
+          customSongName: cachedAudio?.fileName || '',
+          memories:
+            cloudMemories ?? (letterId === DEFAULT_KEEPSAKE_ID ? prev.memories : baseFallback.memories),
+        }));
+        if (cloudMemories) {
+          setActiveSlideIndex(0);
+        }
+        setCloudLoaded(true);
+
+        // Single audioMeta read (and reuses IndexedDB MP3 bytes when uploadId matches!)
+        try {
+          const cloudAudio = await loadCustomAudioFromCloud(letterId);
+          if (reqId !== loadRequestRef.current) return;
+          if (cloudAudio) {
+            setCloudSongName(cloudAudio.fileName);
+            setConfig((prev) => ({
+              ...prev,
+              selectedSongId: 'custom',
+              customSongName: cloudAudio.fileName,
+            }));
+            soundtrackEngine.setCustomAudioUrl(
+              cloudAudio.url,
+              true,
+              cloudAudio.buffer
+            );
+          } else if (cachedAudio && cachedAudio.buffer.byteLength > 0) {
+            const cachedBlob = new Blob([cachedAudio.buffer.slice(0)], {
+              type: cachedAudio.mimeType || 'audio/mpeg',
+            });
+            setCloudSongName(cachedAudio.fileName);
+            soundtrackEngine.setCustomAudioUrl(
+              URL.createObjectURL(cachedBlob),
+              true,
+              cachedAudio.buffer.slice(0)
+            );
+          } else {
+            setCloudSongName(null);
+            setConfig((prev) => ({
+              ...prev,
+              selectedSongId: 'happy-birthday-piano',
+              customSongName: '',
+            }));
+            soundtrackEngine.setTrack('happy-birthday-piano');
+            soundtrackEngine.play();
+          }
+        } catch (err) {
+          console.error('Could not load uploaded audio:', err);
+          if (reqId !== loadRequestRef.current) return;
+          if (cachedAudio && cachedAudio.buffer.byteLength > 0) {
+            const cachedBlob = new Blob([cachedAudio.buffer.slice(0)], {
+              type: cachedAudio.mimeType || 'audio/mpeg',
+            });
+            setCloudSongName(cachedAudio.fileName);
+            soundtrackEngine.setCustomAudioUrl(
+              URL.createObjectURL(cachedBlob),
+              true,
+              cachedAudio.buffer.slice(0)
+            );
+          } else {
+            soundtrackEngine.setTrack('happy-birthday-piano');
+            soundtrackEngine.play();
+          }
+        }
+        return;
+      }
+
+      const nextSongId: SongPresetId =
+        cloudData?.selectedSongId ?? baseFallback.selectedSongId ?? 'happy-birthday-piano';
+
+      if (cloudData || cloudMemories) {
+        setConfig({
+          ...baseFallback,
+          ...(cloudData || {}),
+          customSongName: '',
+          memories: cloudMemories ?? baseFallback.memories,
+        });
+        if (cloudMemories) {
+          setActiveSlideIndex(0);
+        }
+      } else {
+        // Brand-new link that does not exist in cloud yet — check legacy audio only once
+        const legacyAudioMeta = await checkCloudAudioMeta(letterId);
+        if (reqId !== loadRequestRef.current) return;
+        if (legacyAudioMeta) {
+          setCloudSongName(legacyAudioMeta.fileName);
+        }
+        setConfig({
+          ...baseFallback,
+          customSongName: legacyAudioMeta?.fileName || '',
+        });
+      }
+
+      soundtrackEngine.setTrack(nextSongId);
+      if (initialPlayDoneRef.current) {
+        soundtrackEngine.play();
+      }
+      setCloudLoaded(true);
+    } catch (err: unknown) {
+      console.error('Could not load keepsake from cloud:', err);
+      if (reqId !== loadRequestRef.current) return;
+
+      const friendly = formatFriendlyError(
+        err,
+        'Could not load this letter right now. Nothing was deleted — please try again shortly.'
+      );
+      setCloudLoadError(friendly);
+
+      // Prefer real cached letter or non-sample local draft instead of EVER showing sample "Maya"!
+      if (cachedLetter?.exists && cachedLetter.data) {
+        setExistsInCloud(true);
+        setHasDisplayableLetter(true);
+        setConfig((prev) => ({
+          ...(letterId === DEFAULT_KEEPSAKE_ID ? prev : DEFAULT_BIRTHDAY_CONFIG),
+          ...cachedLetter.data,
+          ...(cachedAudio ? { customSongName: cachedAudio.fileName } : {}),
+          memories: cachedMemories ?? prev.memories,
+        }));
+        if (cachedAudio && cachedAudio.buffer.byteLength > 0) {
+          const cachedBlob = new Blob([cachedAudio.buffer.slice(0)], {
+            type: cachedAudio.mimeType || 'audio/mpeg',
+          });
+          setCloudSongName(cachedAudio.fileName);
+          soundtrackEngine.setCustomAudioUrl(
+            URL.createObjectURL(cachedBlob),
+            true,
+            cachedAudio.buffer.slice(0)
+          );
+        }
+      } else if (letterId === DEFAULT_KEEPSAKE_ID) {
+        const localSaved = loadSavedConfig();
+        const isNotSample =
+          localSaved.recipientName !== DEFAULT_BIRTHDAY_CONFIG.recipientName ||
+          localSaved.letterBody !== DEFAULT_BIRTHDAY_CONFIG.letterBody;
+        if (isNotSample) {
+          setHasDisplayableLetter(true);
+          setConfig(localSaved);
+        } else {
+          setHasDisplayableLetter(false);
+        }
+      } else {
+        setHasDisplayableLetter(false);
+      }
+
+      setCloudLoaded(true);
+    }
+  }, []);
+
+  // Load the requested letter once on mount (preserving ?letter=<id> and cleaning legacy #wish=)
+  useEffect(() => {
+    if (typeof window !== 'undefined' && window.location.hash.startsWith('#wish=')) {
+      replaceLetterQueryParam(activeLetterIdRef.current);
+    }
+    void loadLetterById(activeLetterIdRef.current, false);
+  }, [loadLetterById]);
+
+  // Load the owner's private sidebar list once when signed in (no re-fetch on keystrokes)
+  const ownerIndexLoadedForUidRef = useRef<string | null>(null);
+  const autoIndexedIdsRef = useRef<Set<string>>(new Set());
+  const configSummaryRef = useRef({
+    recipientName: config.recipientName,
+    birthdayDate: config.birthdayDate,
+    letterTitle: config.letterTitle,
+  });
+
+  useEffect(() => {
+    configSummaryRef.current = {
+      recipientName: config.recipientName,
+      birthdayDate: config.birthdayDate,
+      letterTitle: config.letterTitle,
+    };
+  }, [config.birthdayDate, config.letterTitle, config.recipientName]);
+
+  useEffect(() => {
+    if (!isOwner || !user) {
+      ownerIndexLoadedForUidRef.current = null;
+      autoIndexedIdsRef.current.clear();
+      return;
+    }
+    if (ownerIndexLoadedForUidRef.current === user.uid) return;
+
+    let active = true;
+    setLettersLoading(true);
+    listOwnerLetters(user.uid)
+      .then((items) => {
+        if (!active) return;
+        ownerIndexLoadedForUidRef.current = user.uid;
+        setOwnerLetters(items);
       })
       .catch((err: unknown) => {
-        console.error('Could not load keepsake from cloud:', err);
-        if (active) setCloudLoaded(true);
+        console.error('Could not load owner letters:', err);
+      })
+      .finally(() => {
+        if (active) setLettersLoading(false);
       });
     return () => {
       active = false;
     };
-  }, []);
+  }, [isOwner, user]);
 
-  // One-time automatic migration: if owner already had local uploaded photos before cloud sync existed
+  // First-time upgrade safety: ensure the currently open existing cloud letter appears in sidebar
   useEffect(() => {
     if (
+      !isOwner ||
+      !user ||
+      !cloudLoaded ||
+      !existsInCloud ||
+      lettersLoading ||
+      ownerIndexLoadedForUidRef.current !== user.uid ||
+      autoIndexedIdsRef.current.has(activeLetterId)
+    ) {
+      return;
+    }
+
+    const alreadyIndexed = ownerLetters.some((item) => item.letterId === activeLetterId);
+    if (alreadyIndexed) {
+      autoIndexedIdsRef.current.add(activeLetterId);
+      return;
+    }
+
+    autoIndexedIdsRef.current.add(activeLetterId);
+    const { recipientName, birthdayDate, letterTitle } = configSummaryRef.current;
+    const summary: OwnerLetterSummary = {
+      letterId: activeLetterId,
+      recipientName: recipientName || 'Untitled',
+      birthdayDate: birthdayDate || '',
+      letterTitle: letterTitle || '',
+      updatedAtMs: Date.now(),
+    };
+
+    upsertOwnerLetterIndex(user.uid, activeLetterId, {
+      recipientName: summary.recipientName,
+      birthdayDate: summary.birthdayDate,
+      letterTitle: summary.letterTitle,
+    })
+      .then(() => {
+        setOwnerLetters((prev) =>
+          prev.some((item) => item.letterId === activeLetterId) ? prev : [summary, ...prev]
+        );
+      })
+      .catch((err: unknown) => {
+        console.error('Could not add existing letter to sidebar index:', err);
+      });
+  }, [activeLetterId, cloudLoaded, existsInCloud, isOwner, lettersLoading, ownerLetters, user]);
+
+  // One-time automatic migration: only for legacy default letter if owner had local uploaded photos before cloud sync existed
+  useEffect(() => {
+    if (
+      activeLetterId !== DEFAULT_KEEPSAKE_ID ||
       !cloudLoaded ||
       !isOwner ||
       !user ||
@@ -229,10 +619,16 @@ const KeepsakeApp: React.FC = () => {
     setPhotoSyncError(null);
     setSaveStatus('saving');
     setSaveError(null);
-    syncLocalDataPhotosToCloud(user.uid, config.memories, (done, total) => {
-      setPhotoUploadStatus(`Syncing existing photos… (${done}/${total})`);
-    })
+    syncLocalDataPhotosToCloud(
+      user.uid,
+      config.memories,
+      (done, total) => {
+        setPhotoUploadStatus(`Syncing existing photos… (${done}/${total})`);
+      },
+      activeLetterId
+    )
       .then((res) => {
+        if (activeLetterIdRef.current !== activeLetterId) return;
         cloudPhotoIdsRef.current = res.cloudIds;
         setCloudPhotoCount(res.cloudIds.length);
         setPhotoMetaExistsInCloud(true);
@@ -241,37 +637,74 @@ const KeepsakeApp: React.FC = () => {
         setSaveStatus('saved');
       })
       .catch((err: unknown) => {
+        if (activeLetterIdRef.current !== activeLetterId) return;
         const msg = formatFriendlyError(err, 'Could not sync photos online.');
         setPhotoUploadStatus(null);
         setPhotoSyncError(msg);
         setSaveError(msg);
         setSaveStatus('error');
       });
-  }, [cloudLoaded, config.memories, isOwner, photoMetaExistsInCloud, user]);
+  }, [activeLetterId, cloudLoaded, config.memories, isOwner, photoMetaExistsInCloud, user]);
 
   // Debounced cloud save strictly when verified owner edits greeting text/settings
+  // NEVER overwrite cloud data if the initial cloud load failed!
   useEffect(() => {
-    if (!cloudLoaded || !dirtyRef.current || !isOwner || !user) return;
+    if (!cloudLoaded || cloudLoadError || !dirtyRef.current || !isOwner || !user) return;
+    const targetId = activeLetterId;
     setSaveStatus('saving');
     setSaveError(null);
     const timer = window.setTimeout(() => {
       dirtyRef.current = false;
-      saveOwnerKeepsake(user.uid, config, existsInCloud)
-        .then(() => {
+      saveOwnerKeepsake(user.uid, config, existsInCloud, targetId)
+        .then(async () => {
+          void setCachedLetter(targetId, true, {
+            recipientName: config.recipientName,
+            senderName: config.senderName,
+            birthdayDate: config.birthdayDate,
+            turningAge: config.turningAge,
+            letterTitle: config.letterTitle,
+            letterSalutation: config.letterSalutation,
+            letterBody: config.letterBody,
+            letterSignOff: config.letterSignOff,
+            secretWish: config.secretWish,
+            selectedSongId: config.selectedSongId,
+            slideshowIntervalSec: config.slideshowIntervalSec,
+            animationTheme: config.animationTheme,
+          });
+          invalidateServerKeepsakeCache(targetId);
+          await upsertOwnerLetterIndex(user.uid, targetId, {
+            recipientName: config.recipientName || 'Untitled',
+            birthdayDate: config.birthdayDate || '',
+            letterTitle: config.letterTitle || '',
+          }).catch(() => {});
+          if (activeLetterIdRef.current !== targetId) return;
           setExistsInCloud(true);
           setSaveStatus('saved');
+          setOwnerLetters((prev) => {
+            const summary: OwnerLetterSummary = {
+              letterId: targetId,
+              recipientName: config.recipientName || 'Untitled',
+              birthdayDate: config.birthdayDate || '',
+              letterTitle: config.letterTitle || '',
+              updatedAtMs: Date.now(),
+            };
+            const others = prev.filter((item) => item.letterId !== targetId);
+            return [summary, ...others];
+          });
         })
         .catch((err: unknown) => {
+          if (activeLetterIdRef.current !== targetId) return;
           setSaveError(formatFriendlyError(err, 'Could not save changes online.'));
           setSaveStatus('error');
         });
     }, 600);
     return () => window.clearTimeout(timer);
-  }, [config, cloudLoaded, existsInCloud, isOwner, user]);
+  }, [activeLetterId, config, cloudLoadError, cloudLoaded, existsInCloud, isOwner, user]);
 
   // Debounced cloud save for slideshow order, captions, dates, and deletions
   useEffect(() => {
-    if (!cloudLoaded || !photoDirtyRef.current || !isOwner || !user || photoUploadStatus) return;
+    if (!cloudLoaded || cloudLoadError || !photoDirtyRef.current || !isOwner || !user || photoUploadStatus) return;
+    const targetId = activeLetterId;
     setSaveStatus('saving');
     setPhotoSyncError(null);
     const timer = window.setTimeout(() => {
@@ -280,15 +713,19 @@ const KeepsakeApp: React.FC = () => {
         user.uid,
         config.memories,
         photoMetaExistsInCloud,
-        cloudPhotoIdsRef.current
+        cloudPhotoIdsRef.current,
+        targetId
       )
         .then((res) => {
+          invalidateServerKeepsakeCache(targetId);
+          if (activeLetterIdRef.current !== targetId) return;
           cloudPhotoIdsRef.current = res.cloudIds;
           setCloudPhotoCount(res.cloudIds.length);
           setPhotoMetaExistsInCloud(true);
           setSaveStatus('saved');
         })
         .catch((err: unknown) => {
+          if (activeLetterIdRef.current !== targetId) return;
           const msg = formatFriendlyError(err, 'Could not update photos online.');
           setPhotoSyncError(msg);
           setSaveError(msg);
@@ -296,7 +733,7 @@ const KeepsakeApp: React.FC = () => {
         });
     }, 600);
     return () => window.clearTimeout(timer);
-  }, [config.memories, cloudLoaded, isOwner, photoMetaExistsInCloud, photoUploadStatus, user]);
+  }, [activeLetterId, config.memories, cloudLoadError, cloudLoaded, isOwner, photoMetaExistsInCloud, photoUploadStatus, user]);
 
   // Sync track selection & subscribe to audio state
   useEffect(() => {
@@ -347,12 +784,17 @@ const KeepsakeApp: React.FC = () => {
     };
   }, []);
 
-  // Persist local draft only for verified owner once cloud state has settled
+  // Persist local draft only when cloud loaded cleanly so quota errors never overwrite local backup with "Maya"
   useEffect(() => {
-    if (isOwner && cloudLoaded) {
+    if (
+      isOwner &&
+      cloudLoaded &&
+      !cloudLoadError &&
+      activeLetterId === DEFAULT_KEEPSAKE_ID
+    ) {
       saveConfig(config);
     }
-  }, [cloudLoaded, config, isOwner]);
+  }, [activeLetterId, cloudLoadError, cloudLoaded, config, isOwner]);
 
   useEffect(() => {
     document.title = config.recipientName
@@ -389,7 +831,7 @@ const KeepsakeApp: React.FC = () => {
   }, []);
 
   const handleUnlockAudio = useCallback(() => {
-    soundtrackEngine.unlock();
+    soundtrackEngine.startFromUserGesture();
   }, []);
 
   const handleToggleAudio = useCallback(() => {
@@ -412,20 +854,35 @@ const KeepsakeApp: React.FC = () => {
       }));
       soundtrackEngine.play();
 
+      const targetId = activeLetterId;
       setSongUploadStatus('Preparing song…');
       setSaveStatus('saving');
       setSaveError(null);
       try {
-        const result = await uploadCustomAudioToCloud(user.uid, file, (done, total) => {
-          setSongUploadStatus(`Uploading song… (${done}/${total})`);
-        });
+        const result = await uploadCustomAudioToCloud(
+          user.uid,
+          file,
+          (done, total) => {
+            setSongUploadStatus(`Uploading song… (${done}/${total})`);
+          },
+          targetId
+        );
         const nextConfig: BirthdayConfig = {
           ...config,
           selectedSongId: 'custom' as SongPresetId,
           customSongName: result.fileName,
         };
-        // Save keepsakes/primary immediately so there is zero debounce race when copying the link
-        await saveOwnerKeepsake(user.uid, nextConfig, existsInCloud);
+        // Save this letter immediately so there is zero debounce race when copying its unique link
+        await saveOwnerKeepsake(user.uid, nextConfig, existsInCloud, targetId);
+        invalidateServerKeepsakeCache(targetId);
+        await upsertOwnerLetterIndex(user.uid, targetId, {
+          recipientName: nextConfig.recipientName || 'Untitled',
+          birthdayDate: nextConfig.birthdayDate || '',
+          letterTitle: nextConfig.letterTitle || '',
+        }).catch(() => {});
+        if (activeLetterIdRef.current !== targetId) {
+          return `Saved "${result.fileName}" online!`;
+        }
         setExistsInCloud(true);
         setCloudSongName(result.fileName);
         dirtyRef.current = false;
@@ -445,7 +902,7 @@ const KeepsakeApp: React.FC = () => {
         throw new Error(msg);
       }
     },
-    [config, existsInCloud, isOwner, user]
+    [activeLetterId, config, existsInCloud, isOwner, user]
   );
 
   const handleUploadPhotos = useCallback(
@@ -459,6 +916,7 @@ const KeepsakeApp: React.FC = () => {
         throw new Error(`Maximum of ${MAX_CLOUD_PHOTOS} photos reached. Remove one to add more.`);
       }
 
+      const targetId = activeLetterId;
       const batch = files.slice(0, remaining);
       setPhotoUploadStatus(`Uploading photo 1/${batch.length}…`);
       setSaveStatus('saving');
@@ -469,7 +927,12 @@ const KeepsakeApp: React.FC = () => {
           const file = batch[i];
           setPhotoUploadStatus(`Uploading photo ${i + 1}/${batch.length}…`);
           const compressed = await compressImageFile(file);
-          const { photoId, dataUrl } = await uploadPhotoToCloud(user.uid, compressed);
+          const { photoId, dataUrl } = await uploadPhotoToCloud(
+            user.uid,
+            compressed,
+            undefined,
+            targetId
+          );
           const cleanTitle = file.name.replace(/\.[^.]+$/, '').replace(/[-_]+/g, ' ');
           uploadedSlides.push({
             id: photoId,
@@ -486,8 +949,13 @@ const KeepsakeApp: React.FC = () => {
           user.uid,
           nextMemories,
           photoMetaExistsInCloud,
-          cloudPhotoIdsRef.current
+          cloudPhotoIdsRef.current,
+          targetId
         );
+        invalidateServerKeepsakeCache(targetId);
+        if (activeLetterIdRef.current !== targetId) {
+          return `Saved ${uploadedSlides.length} photo${uploadedSlides.length > 1 ? 's' : ''} online!`;
+        }
         cloudPhotoIdsRef.current = saved.cloudIds;
         setCloudPhotoCount(saved.cloudIds.length);
         setPhotoMetaExistsInCloud(true);
@@ -512,15 +980,18 @@ const KeepsakeApp: React.FC = () => {
               user.uid,
               partialMemories,
               photoMetaExistsInCloud,
-              cloudPhotoIdsRef.current
+              cloudPhotoIdsRef.current,
+              targetId
             );
-            cloudPhotoIdsRef.current = saved.cloudIds;
-            setCloudPhotoCount(saved.cloudIds.length);
-            setPhotoMetaExistsInCloud(true);
-            setConfig((prev) => ({
-              ...prev,
-              memories: [...prev.memories, ...uploadedSlides].slice(0, MAX_CLOUD_PHOTOS),
-            }));
+            if (activeLetterIdRef.current === targetId) {
+              cloudPhotoIdsRef.current = saved.cloudIds;
+              setCloudPhotoCount(saved.cloudIds.length);
+              setPhotoMetaExistsInCloud(true);
+              setConfig((prev) => ({
+                ...prev,
+                memories: [...prev.memories, ...uploadedSlides].slice(0, MAX_CLOUD_PHOTOS),
+              }));
+            }
           } catch {
             // Surface original error below
           }
@@ -533,13 +1004,14 @@ const KeepsakeApp: React.FC = () => {
         throw new Error(msg);
       }
     },
-    [config.memories, isOwner, photoMetaExistsInCloud, user]
+    [activeLetterId, config.memories, isOwner, photoMetaExistsInCloud, user]
   );
 
   const handleSyncPhotosNow = useCallback(async (): Promise<string> => {
     if (!isOwner || !user) {
       throw new Error('Please sign in as the owner to save photos online.');
     }
+    const targetId = activeLetterId;
     setPhotoSyncError(null);
     setSaveStatus('saving');
     setPhotoUploadStatus('Saving photos online…');
@@ -552,7 +1024,12 @@ const KeepsakeApp: React.FC = () => {
         if (mem.imageUrl.startsWith('data:') && !cloudSet.has(mem.id)) {
           uploadedNew += 1;
           setPhotoUploadStatus(`Saving photo ${uploadedNew} online…`);
-          const { photoId, dataUrl } = await uploadPhotoToCloud(user.uid, mem.imageUrl, mem.id);
+          const { photoId, dataUrl } = await uploadPhotoToCloud(
+            user.uid,
+            mem.imageUrl,
+            mem.id,
+            targetId
+          );
           uploadedList.push({ ...mem, id: photoId, imageUrl: dataUrl });
         } else {
           uploadedList.push(mem);
@@ -563,8 +1040,12 @@ const KeepsakeApp: React.FC = () => {
         user.uid,
         uploadedList,
         photoMetaExistsInCloud,
-        cloudPhotoIdsRef.current
+        cloudPhotoIdsRef.current,
+        targetId
       );
+      if (activeLetterIdRef.current !== targetId) {
+        return `All ${saved.cloudIds.length} uploaded photo${saved.cloudIds.length === 1 ? '' : 's'} saved online!`;
+      }
       cloudPhotoIdsRef.current = saved.cloudIds;
       setCloudPhotoCount(saved.cloudIds.length);
       setPhotoMetaExistsInCloud(true);
@@ -581,23 +1062,166 @@ const KeepsakeApp: React.FC = () => {
       setSaveStatus('error');
       throw new Error(msg);
     }
-  }, [config.memories, isOwner, photoMetaExistsInCloud, user]);
+  }, [activeLetterId, config.memories, isOwner, photoMetaExistsInCloud, user]);
+
+  const handleSelectLetter = useCallback(
+    (letterId: string) => {
+      if (letterId === activeLetterIdRef.current) {
+        if (typeof window !== 'undefined' && window.innerWidth < 1024) {
+          setSidebarOpen(false);
+        }
+        return;
+      }
+      replaceLetterQueryParam(letterId);
+      setActiveLetterId(letterId);
+      setIsPreviewingAsFriend(false);
+      setIsLetterHidden(false);
+      setEnvelopeFinished(true);
+      void loadLetterById(letterId, true);
+      if (typeof window !== 'undefined' && window.innerWidth < 1024) {
+        setSidebarOpen(false);
+      }
+    },
+    [loadLetterById]
+  );
+
+  const handleCreateLetter = useCallback(
+    async (recipientName: string, birthdayDate: string): Promise<void> => {
+      if (!isOwner || !user) {
+        throw new Error('Please sign in as the owner to create a letter.');
+      }
+      setCreatingLetter(true);
+      try {
+        const newId = generateUniqueLetterId(recipientName);
+        const freshConfig: BirthdayConfig = {
+          ...DEFAULT_BIRTHDAY_CONFIG,
+          recipientName,
+          senderName: config.senderName || 'With love',
+          birthdayDate,
+          turningAge: '',
+          letterTitle: `Happy Birthday, ${recipientName}`,
+          letterSalutation: `Dear ${recipientName},`,
+          letterBody: `Wishing you the warmest, happiest birthday filled with laughter, calm moments, and everything you've been hoping for.\n\nWrite your personal message for ${recipientName} here.`,
+          letterSignOff: config.letterSignOff || 'With love,',
+          secretWish: `May this new year bring you endless joy, ${recipientName}.`,
+          selectedSongId: 'happy-birthday-piano',
+          customSongName: '',
+          slideshowIntervalSec: config.slideshowIntervalSec || 7,
+          animationTheme: config.animationTheme || 'lanterns',
+          memories: DEFAULT_BIRTHDAY_CONFIG.memories,
+        };
+
+        await saveOwnerKeepsake(user.uid, freshConfig, false, newId);
+        void setCachedLetter(newId, true, {
+          recipientName: freshConfig.recipientName,
+          senderName: freshConfig.senderName,
+          birthdayDate: freshConfig.birthdayDate,
+          turningAge: freshConfig.turningAge,
+          letterTitle: freshConfig.letterTitle,
+          letterSalutation: freshConfig.letterSalutation,
+          letterBody: freshConfig.letterBody,
+          letterSignOff: freshConfig.letterSignOff,
+          secretWish: freshConfig.secretWish,
+          selectedSongId: freshConfig.selectedSongId,
+          slideshowIntervalSec: freshConfig.slideshowIntervalSec,
+          animationTheme: freshConfig.animationTheme,
+        });
+        await upsertOwnerLetterIndex(user.uid, newId, {
+          recipientName: freshConfig.recipientName,
+          birthdayDate: freshConfig.birthdayDate,
+          letterTitle: freshConfig.letterTitle,
+        });
+
+        loadRequestRef.current += 1;
+        soundtrackEngine.clearCustomAudio();
+        soundtrackEngine.setTrack('happy-birthday-piano');
+        soundtrackEngine.play();
+
+        replaceLetterQueryParam(newId);
+        dirtyRef.current = false;
+        photoDirtyRef.current = false;
+        cloudPhotoIdsRef.current = [];
+        autoPhotoSyncAttemptedRef.current = false;
+
+        setActiveLetterId(newId);
+        setCloudLoadError(null);
+        setHasDisplayableLetter(true);
+        setConfig(freshConfig);
+        setExistsInCloud(true);
+        setCloudLoaded(true);
+        setPhotoMetaExistsInCloud(false);
+        setCloudPhotoCount(0);
+        setCloudSongName(null);
+        setPhotoSyncError(null);
+        setSaveError(null);
+        setSaveStatus('saved');
+        setActiveSlideIndex(0);
+        setIsPreviewingAsFriend(false);
+        setIsLetterHidden(false);
+        setEnvelopeFinished(true);
+        setOwnerLetters((prev) => [
+          {
+            letterId: newId,
+            recipientName: freshConfig.recipientName,
+            birthdayDate: freshConfig.birthdayDate,
+            letterTitle: freshConfig.letterTitle,
+            updatedAtMs: Date.now(),
+          },
+          ...prev.filter((item) => item.letterId !== newId),
+        ]);
+        setSidebarOpen(false);
+        setEditorTab('letter');
+        setEditorOpen(true);
+      } finally {
+        setCreatingLetter(false);
+      }
+    },
+    [config.animationTheme, config.letterSignOff, config.senderName, config.slideshowIntervalSec, isOwner, user]
+  );
+
+  const handleDeleteLetter = useCallback(
+    async (letterId: string): Promise<void> => {
+      if (!isOwner || !user) return;
+      await deleteOwnerLetterIndex(user.uid, letterId);
+      await Promise.all([
+        deleteAllPhotosFromCloud(letterId),
+        deleteCustomAudioFromCloud(letterId),
+        deleteCachedLetterAssets(letterId),
+      ]);
+      await deleteOwnerKeepsake(letterId);
+      invalidateServerKeepsakeCache(letterId);
+
+      const remaining = ownerLetters.filter((item) => item.letterId !== letterId);
+      setOwnerLetters(remaining);
+
+      if (activeLetterIdRef.current === letterId) {
+        const nextId = remaining[0]?.letterId || DEFAULT_KEEPSAKE_ID;
+        replaceLetterQueryParam(nextId);
+        setActiveLetterId(nextId);
+        void loadLetterById(nextId, true);
+      }
+    },
+    [isOwner, loadLetterById, ownerLetters, user]
+  );
 
   const handleResetDefaults = useCallback(() => {
     if (!isOwner) return;
-    clearSavedConfig();
+    if (activeLetterId === DEFAULT_KEEPSAKE_ID) {
+      clearSavedConfig();
+    }
     if (window.location.hash.startsWith('#wish=')) {
-      window.history.replaceState(null, '', window.location.pathname);
+      replaceLetterQueryParam(activeLetterId);
     }
     dirtyRef.current = true;
     photoDirtyRef.current = true;
     setConfig(DEFAULT_BIRTHDAY_CONFIG);
     setActiveSlideIndex(0);
     setIsPreviewingAsFriend(false);
-  }, [isOwner]);
+  }, [activeLetterId, isOwner]);
 
   const handleSignOut = useCallback(async () => {
     setEditorOpen(false);
+    setSidebarOpen(false);
     setIsPreviewingAsFriend(false);
     await signOut(auth);
   }, []);
@@ -629,6 +1253,22 @@ const KeepsakeApp: React.FC = () => {
         theme={config.animationTheme}
         burstRequest={burstRequest}
       />
+
+      {/* 2b. Top-Left Corner: Owner-Only Toggle for Hideable Letters Sidebar */}
+      {isOwner && !isPreviewingAsFriend && !sidebarOpen && (
+        <button
+          type="button"
+          onClick={() => setSidebarOpen(true)}
+          className="fixed top-4 left-5 z-40 inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full bg-[#161412]/65 hover:bg-[#161412]/85 text-[#FAF9F6] border border-white/15 backdrop-blur-md text-xs font-medium transition-colors cursor-pointer whitespace-nowrap"
+          aria-label="Open your letters sidebar"
+        >
+          <PanelLeft className="w-3.5 h-3.5" />
+          <span>Letters</span>
+          {ownerLetters.length > 0 && (
+            <span className="text-[11px] text-white/70">{ownerLetters.length}</span>
+          )}
+        </button>
+      )}
 
       {/* 3. Top-Right Corner: Quiet Lock Icon for Receiver / Customize & Sign Out for Owner */}
       <div className="fixed top-4 right-5 z-40 flex items-center gap-2">
@@ -676,8 +1316,27 @@ const KeepsakeApp: React.FC = () => {
         )}
       </div>
 
-      {/* 4. Arriving & Auto-Opening Envelope */}
-      {!envelopeFinished && (
+      {/* 4. Honest Retry Notice when cloud quota is temporarily reached and no local cache exists */}
+      {cloudLoaded && cloudLoadError && !hasDisplayableLetter && (
+        <div className="fixed inset-0 z-30 flex items-center justify-center p-6 bg-[#161412]/80 backdrop-blur-sm">
+          <div className="max-w-sm w-full rounded-2xl bg-[#FCFBF8] text-[#1C1917] p-7 text-center shadow-2xl border border-[#1C1917]/10">
+            <h1 className="font-display text-2xl font-semibold">Temporarily unavailable</h1>
+            <p className="mt-2.5 text-sm text-[#57534E] leading-relaxed">
+              {cloudLoadError}
+            </p>
+            <button
+              type="button"
+              onClick={() => void loadLetterById(activeLetterId, false)}
+              className="mt-5 px-5 py-2.5 rounded-full bg-[#C83E4D] hover:bg-[#AE303E] text-white text-sm font-medium transition-colors cursor-pointer"
+            >
+              Try Again
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* 4b. Arriving Envelope (auto-opens if audio plays, otherwise waits for one tap to start music) */}
+      {hasDisplayableLetter && !envelopeFinished && (
         <EnvelopeIntro
           key={envelopeKey}
           recipientName={config.recipientName}
@@ -685,6 +1344,7 @@ const KeepsakeApp: React.FC = () => {
           birthdayDate={config.birthdayDate}
           letterSalutation={config.letterSalutation}
           letterPreviewLine={firstPreviewLine}
+          isAudioPlaying={audioState.isPlaying}
           onUnlockAudio={handleUnlockAudio}
           onComplete={handleEnvelopeComplete}
         />
@@ -693,13 +1353,13 @@ const KeepsakeApp: React.FC = () => {
       {/* 5. Open Floating Birthday Letter */}
       <FloatingLetterCard
         config={config}
-        isVisible={envelopeFinished && !isLetterHidden && !cakeOpen}
+        isVisible={hasDisplayableLetter && envelopeFinished && !isLetterHidden && !cakeOpen}
         onRevealWish={() => setBurstRequest({ id: Date.now(), intensity: 'grand' })}
         onOpenCake={() => setCakeOpen(true)}
       />
 
       {/* 6. Minimal Floating Bottom Bar */}
-      {envelopeFinished && (
+      {hasDisplayableLetter && envelopeFinished && (
         <SimpleControlsBar
           selectedSongId={config.selectedSongId}
           customSongName={config.customSongName}
@@ -746,7 +1406,22 @@ const KeepsakeApp: React.FC = () => {
         onOwnerVerified={handleOwnerVerified}
       />
 
-      {/* 9. Simple 3-Tab Editor Drawer (only rendered/accessible for verified owner) */}
+      {/* 9. Hideable Owner-Only Sidebar for All Created Letters */}
+      {isOwner && !isPreviewingAsFriend && (
+        <LettersSidebar
+          isOpen={sidebarOpen}
+          onClose={() => setSidebarOpen(false)}
+          letters={ownerLetters}
+          activeLetterId={activeLetterId}
+          isLoading={lettersLoading}
+          isCreating={creatingLetter}
+          onSelectLetter={handleSelectLetter}
+          onCreateLetter={handleCreateLetter}
+          onDeleteLetter={handleDeleteLetter}
+        />
+      )}
+
+      {/* 10. Simple 3-Tab Editor Drawer (only rendered/accessible for verified owner) */}
       {isOwner && (
         <SimpleEditorDrawer
           isOpen={editorOpen}
@@ -767,13 +1442,18 @@ const KeepsakeApp: React.FC = () => {
           onReplayEnvelope={handleReplayEnvelope}
           onPreviewAsFriend={() => {
             setIsPreviewingAsFriend(true);
+            setSidebarOpen(false);
             handleReplayEnvelope();
           }}
           onResetDefaults={handleResetDefaults}
           onSignOut={() => void handleSignOut()}
           ownerEmail={user?.email}
-          saveStatus={saveStatus}
-          saveError={saveError}
+          saveStatus={cloudLoadError ? 'error' : saveStatus}
+          saveError={cloudLoadError || saveError}
+          activeLetterId={activeLetterId}
+          shareUrl={buildLetterShareUrl(activeLetterId)}
+          onToggleLettersSidebar={() => setSidebarOpen((p) => !p)}
+          isLettersSidebarOpen={sidebarOpen}
         />
       )}
     </div>

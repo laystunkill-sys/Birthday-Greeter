@@ -1,7 +1,7 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Volume2 } from 'lucide-react';
 
-export type EnvelopePhase = 'arriving' | 'unsealing' | 'opening' | 'rising' | 'done';
+export type EnvelopePhase = 'arriving' | 'ready' | 'unsealing' | 'opening' | 'rising' | 'done';
 
 interface EnvelopeIntroProps {
   recipientName: string;
@@ -9,6 +9,7 @@ interface EnvelopeIntroProps {
   birthdayDate: string;
   letterSalutation: string;
   letterPreviewLine: string;
+  isAudioPlaying: boolean;
   onUnlockAudio: () => void;
   onComplete: () => void;
 }
@@ -19,53 +20,95 @@ export const EnvelopeIntro: React.FC<EnvelopeIntroProps> = ({
   birthdayDate,
   letterSalutation,
   letterPreviewLine,
+  isAudioPlaying,
   onUnlockAudio,
   onComplete,
 }) => {
   const [phase, setPhase] = useState<EnvelopePhase>('arriving');
+  const timersRef = useRef<number[]>([]);
+  const startedOpenRef = useRef(false);
+  const audioPlayingRef = useRef(isAudioPlaying);
 
   useEffect(() => {
-    const prefersReduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    if (prefersReduced) {
-      const quickTimer = window.setTimeout(() => {
+    audioPlayingRef.current = isAudioPlaying;
+  }, [isAudioPlaying]);
+
+  const clearTimers = useCallback(() => {
+    for (const id of timersRef.current) {
+      window.clearTimeout(id);
+    }
+    timersRef.current = [];
+  }, []);
+
+  const runOpenSequence = useCallback(
+    (quick = false) => {
+      if (startedOpenRef.current) return;
+      startedOpenRef.current = true;
+      clearTimers();
+
+      const prefersReduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      if (prefersReduced) {
         setPhase('done');
         onComplete();
-      }, 900);
-      return () => window.clearTimeout(quickTimer);
-    }
+        return;
+      }
 
-    const t1 = window.setTimeout(() => setPhase('unsealing'), 1200);
-    const t2 = window.setTimeout(() => setPhase('opening'), 1650);
-    const t3 = window.setTimeout(() => setPhase('rising'), 2250);
-    const t4 = window.setTimeout(() => {
-      setPhase('done');
-      onComplete();
-    }, 3250);
+      setPhase('unsealing');
+      const t1 = window.setTimeout(() => setPhase('opening'), quick ? 320 : 450);
+      const t2 = window.setTimeout(() => setPhase('rising'), quick ? 850 : 1050);
+      const t3 = window.setTimeout(() => {
+        setPhase('done');
+        onComplete();
+      }, quick ? 1700 : 1950);
+      timersRef.current.push(t1, t2, t3);
+    },
+    [clearTimers, onComplete]
+  );
+
+  // Arrival glide — if music is already playing (autoplay allowed or Replay), open automatically;
+  // otherwise pause on the gently floating sealed envelope so one tap starts music & opens the seal.
+  useEffect(() => {
+    const arriveTimer = window.setTimeout(() => {
+      if (audioPlayingRef.current) {
+        runOpenSequence(false);
+      } else {
+        setPhase('ready');
+      }
+    }, 1150);
+    timersRef.current.push(arriveTimer);
 
     return () => {
-      window.clearTimeout(t1);
-      window.clearTimeout(t2);
-      window.clearTimeout(t3);
-      window.clearTimeout(t4);
+      clearTimers();
     };
-  }, [onComplete]);
+  }, [clearTimers, runOpenSequence]);
 
-  const isSealBroken = phase === 'unsealing' || phase === 'opening' || phase === 'rising' || phase === 'done';
+  // If browser autoplay succeeds right after the envelope settles, auto-open right away
+  useEffect(() => {
+    if (phase === 'ready' && isAudioPlaying) {
+      runOpenSequence(false);
+    }
+  }, [isAudioPlaying, phase, runOpenSequence]);
+
+  const handleOpenWithMusic = useCallback(() => {
+    // Synchronously start/unlock audio inside the direct user tap gesture
+    onUnlockAudio();
+    runOpenSequence(true);
+  }, [onUnlockAudio, runOpenSequence]);
+
+  const handleOpenSilently = useCallback(
+    (e: React.MouseEvent) => {
+      e.stopPropagation();
+      runOpenSequence(true);
+    },
+    [runOpenSequence]
+  );
+
+  const isSealBroken =
+    phase === 'unsealing' || phase === 'opening' || phase === 'rising' || phase === 'done';
   const isFlapOpen = phase === 'opening' || phase === 'rising' || phase === 'done';
   const isLetterRising = phase === 'rising' || phase === 'done';
   const isExiting = phase === 'rising' || phase === 'done';
-
-  const handleInteraction = () => {
-    onUnlockAudio();
-    if (phase === 'arriving' || phase === 'unsealing') {
-      setPhase('opening');
-      window.setTimeout(() => setPhase('rising'), 500);
-      window.setTimeout(() => {
-        setPhase('done');
-        onComplete();
-      }, 1350);
-    }
-  };
+  const isWaitingForTap = phase === 'ready';
 
   const initial = (recipientName?.trim()?.[0] || senderName?.trim()?.[0] || 'B').toUpperCase();
 
@@ -74,14 +117,14 @@ export const EnvelopeIntro: React.FC<EnvelopeIntroProps> = ({
       className={`fixed inset-0 z-30 flex flex-col items-center justify-center px-6 select-none transition-opacity duration-700 ${
         phase === 'done' ? 'opacity-0 pointer-events-none' : 'opacity-100'
       }`}
-      onClick={handleInteraction}
+      onClick={handleOpenWithMusic}
       role="button"
       tabIndex={0}
-      aria-label={`Opening birthday letter for ${recipientName}. Tap anywhere to enable music.`}
+      aria-label={`Birthday letter for ${recipientName}. Tap to open with music.`}
       onKeyDown={(e) => {
         if (e.key === 'Enter' || e.key === ' ') {
           e.preventDefault();
-          handleInteraction();
+          handleOpenWithMusic();
         }
       }}
     >
@@ -102,9 +145,11 @@ export const EnvelopeIntro: React.FC<EnvelopeIntroProps> = ({
 
       {/* Tactile 3D Envelope Stage */}
       <div
-        className={`perspective-envelope w-full max-w-[380px] sm:max-w-[440px] transition-all duration-700 ease-out ${
+        className={`perspective-envelope w-full max-w-[380px] sm:max-w-[440px] transition-all duration-700 ease-out cursor-pointer ${
           phase === 'arriving' ? 'animate-envelope-arrive' : ''
-        } ${isExiting ? 'translate-y-12 scale-95 opacity-0' : ''}`}
+        } ${isWaitingForTap ? 'animate-subtle-float' : ''} ${
+          isExiting ? 'translate-y-12 scale-95 opacity-0' : ''
+        }`}
       >
         <div className="relative w-full aspect-[1.52/1] preserve-3d">
           {/* Envelope Back Interior */}
@@ -190,8 +235,10 @@ export const EnvelopeIntro: React.FC<EnvelopeIntroProps> = ({
 
           {/* Cinnabar Wax Seal centered at the flap apex */}
           <div
-            className={`absolute left-1/2 top-[53%] z-40 w-14 h-14 rounded-full flex items-center justify-center shadow-[0_8px_22px_rgba(140,34,47,0.45)] border border-[#8E2532]/60 ${
-              isSealBroken ? 'animate-seal-release' : '-translate-x-1/2 -translate-y-1/2'
+            className={`absolute left-1/2 top-[53%] z-40 w-14 h-14 rounded-full flex items-center justify-center shadow-[0_8px_22px_rgba(140,34,47,0.45)] border border-[#8E2532]/60 transition-transform duration-300 ${
+              isSealBroken
+                ? 'animate-seal-release'
+                : '-translate-x-1/2 -translate-y-1/2 hover:scale-105'
             }`}
             style={{
               background:
@@ -207,20 +254,34 @@ export const EnvelopeIntro: React.FC<EnvelopeIntroProps> = ({
         </div>
       </div>
 
-      {/* Subtle tap hint for browser audio unlock */}
-      <button
-        type="button"
-        onClick={(e) => {
-          e.stopPropagation();
-          onUnlockAudio();
-        }}
-        className={`mt-9 inline-flex items-center gap-2 text-xs text-[#FAF9F6]/75 hover:text-[#FAF9F6] transition-opacity duration-500 cursor-pointer ${
-          isExiting ? 'opacity-0' : 'opacity-100'
+      {/* Action CTA: starts audio synchronously inside the single opening tap */}
+      <div
+        className={`mt-9 flex flex-col items-center gap-3 transition-opacity duration-500 ${
+          isExiting ? 'opacity-0 pointer-events-none' : 'opacity-100'
         }`}
       >
-        <Volume2 className="w-3.5 h-3.5" />
-        <span>Opening automatically · Tap anywhere for music</span>
-      </button>
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            handleOpenWithMusic();
+          }}
+          className="inline-flex items-center gap-2 px-6 py-2.5 rounded-full bg-[#C83E4D] hover:bg-[#AE303E] text-white text-sm font-medium shadow-[0_10px_28px_rgba(200,62,77,0.4)] transition-all cursor-pointer"
+        >
+          <Volume2 className="w-4 h-4" />
+          <span>{isWaitingForTap ? 'Tap to Open with Music' : 'Open with Music'}</span>
+        </button>
+
+        {isWaitingForTap && (
+          <button
+            type="button"
+            onClick={handleOpenSilently}
+            className="text-xs text-[#FAF9F6]/65 hover:text-[#FAF9F6] transition-colors cursor-pointer"
+          >
+            Open without sound
+          </button>
+        )}
+      </div>
     </div>
   );
 };

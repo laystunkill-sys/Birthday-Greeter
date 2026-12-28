@@ -7,9 +7,10 @@ import {
   updateDoc,
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from './config';
+import { getCachedAudio, setCachedAudio } from '../utils/letterCache';
 
 const KEEPSAKES_COLLECTION = 'keepsakes';
-const PRIMARY_DOC_ID = 'primary';
+const DEFAULT_KEEPSAKE_ID = 'primary';
 const AUDIO_META_COLLECTION = 'audioMeta';
 const AUDIO_META_DOC_ID = 'current';
 const AUDIO_CHUNKS_COLLECTION = 'audioChunks';
@@ -78,7 +79,8 @@ function safeMimeType(rawType: string, fileName: string): string {
 export async function uploadCustomAudioToCloud(
   ownerId: string,
   file: File,
-  onProgress?: (uploaded: number, total: number) => void
+  onProgress?: (uploaded: number, total: number) => void,
+  keepsakeId: string = DEFAULT_KEEPSAKE_ID
 ): Promise<{ fileName: string; uploadId: string }> {
   if (file.size <= 0) {
     throw new Error('Selected audio file is empty.');
@@ -101,11 +103,11 @@ export async function uploadCustomAudioToCloud(
     throw new Error('Audio file is too large to save online. Please try a shorter or compressed MP3.');
   }
 
-  const metaPath = `${KEEPSAKES_COLLECTION}/${PRIMARY_DOC_ID}/${AUDIO_META_COLLECTION}/${AUDIO_META_DOC_ID}`;
+  const metaPath = `${KEEPSAKES_COLLECTION}/${keepsakeId}/${AUDIO_META_COLLECTION}/${AUDIO_META_DOC_ID}`;
   const metaRef = doc(
     db,
     KEEPSAKES_COLLECTION,
-    PRIMARY_DOC_ID,
+    keepsakeId,
     AUDIO_META_COLLECTION,
     AUDIO_META_DOC_ID
   );
@@ -126,10 +128,10 @@ export async function uploadCustomAudioToCloud(
   // 1. Upload every chunk under the new unique uploadId (atomic swap!)
   for (let i = 0; i < chunks.length; i += 1) {
     const chunkId = `${uploadId}_${i}`;
-    const chunkPath = `${KEEPSAKES_COLLECTION}/${PRIMARY_DOC_ID}/${AUDIO_CHUNKS_COLLECTION}/${chunkId}`;
+    const chunkPath = `${KEEPSAKES_COLLECTION}/${keepsakeId}/${AUDIO_CHUNKS_COLLECTION}/${chunkId}`;
     try {
       await setDoc(
-        doc(db, KEEPSAKES_COLLECTION, PRIMARY_DOC_ID, AUDIO_CHUNKS_COLLECTION, chunkId),
+        doc(db, KEEPSAKES_COLLECTION, keepsakeId, AUDIO_CHUNKS_COLLECTION, chunkId),
         {
           ownerId,
           uploadId,
@@ -180,7 +182,7 @@ export async function uploadCustomAudioToCloud(
         doc(
           db,
           KEEPSAKES_COLLECTION,
-          PRIMARY_DOC_ID,
+          keepsakeId,
           AUDIO_CHUNKS_COLLECTION,
           `${prevId}_${i}`
         )
@@ -188,21 +190,31 @@ export async function uploadCustomAudioToCloud(
     }
   }
 
+  // Cache locally so the uploader's device never re-downloads all chunks
+  void setCachedAudio(keepsakeId, {
+    uploadId,
+    fileName,
+    mimeType,
+    buffer: arrayBuffer.slice(0),
+  });
+
   return { fileName, uploadId };
 }
 
-export async function loadCustomAudioFromCloud(): Promise<{
+export async function loadCustomAudioFromCloud(
+  keepsakeId: string = DEFAULT_KEEPSAKE_ID
+): Promise<{
   url: string;
   mimeType: string;
   fileName: string;
   uploadId: string;
   buffer: ArrayBuffer;
 } | null> {
-  const metaPath = `${KEEPSAKES_COLLECTION}/${PRIMARY_DOC_ID}/${AUDIO_META_COLLECTION}/${AUDIO_META_DOC_ID}`;
+  const metaPath = `${KEEPSAKES_COLLECTION}/${keepsakeId}/${AUDIO_META_COLLECTION}/${AUDIO_META_DOC_ID}`;
   let meta: CloudAudioMeta | null = null;
   try {
     const metaSnap = await getDoc(
-      doc(db, KEEPSAKES_COLLECTION, PRIMARY_DOC_ID, AUDIO_META_COLLECTION, AUDIO_META_DOC_ID)
+      doc(db, KEEPSAKES_COLLECTION, keepsakeId, AUDIO_META_COLLECTION, AUDIO_META_DOC_ID)
     );
     if (!metaSnap.exists()) return null;
     meta = metaSnap.data() as CloudAudioMeta;
@@ -214,11 +226,28 @@ export async function loadCustomAudioFromCloud(): Promise<{
     return null;
   }
 
+  const mimeType = safeMimeType(meta.mimeType || 'audio/mpeg', meta.fileName || '');
+  const resolvedName = meta.fileName || 'Custom Song';
+
+  // Reuse cached audio bytes if uploadId hasn't changed (saves up to 28 reads per visit!)
+  const cached = await getCachedAudio(keepsakeId);
+  if (cached && cached.uploadId === meta.uploadId && cached.buffer.byteLength > 0) {
+    const cachedBlob = new Blob([cached.buffer.slice(0)], { type: cached.mimeType || mimeType });
+    const cachedUrl = URL.createObjectURL(cachedBlob);
+    return {
+      url: cachedUrl,
+      mimeType: cached.mimeType || mimeType,
+      fileName: resolvedName,
+      uploadId: meta.uploadId,
+      buffer: cached.buffer.slice(0),
+    };
+  }
+
   const count = Math.min(meta.chunkCount, MAX_CHUNKS);
   const chunkPromises = Array.from({ length: count }, (_, idx) => {
     const chunkId = `${meta!.uploadId}_${idx}`;
     return getDoc(
-      doc(db, KEEPSAKES_COLLECTION, PRIMARY_DOC_ID, AUDIO_CHUNKS_COLLECTION, chunkId)
+      doc(db, KEEPSAKES_COLLECTION, keepsakeId, AUDIO_CHUNKS_COLLECTION, chunkId)
     );
   });
 
@@ -231,23 +260,30 @@ export async function loadCustomAudioFromCloud(): Promise<{
     base64 += data;
   }
 
-  const mimeType = safeMimeType(meta.mimeType || 'audio/mpeg', meta.fileName || '');
   const blob = base64ToBlob(base64, mimeType);
   const buffer = await blob.arrayBuffer();
+  void setCachedAudio(keepsakeId, {
+    uploadId: meta.uploadId,
+    fileName: resolvedName,
+    mimeType,
+    buffer: buffer.slice(0),
+  });
   const url = URL.createObjectURL(blob);
   return {
     url,
     mimeType,
-    fileName: meta.fileName || 'Custom Song',
+    fileName: resolvedName,
     uploadId: meta.uploadId,
     buffer,
   };
 }
 
-export async function checkCloudAudioMeta(): Promise<{ fileName: string; uploadId: string } | null> {
+export async function checkCloudAudioMeta(
+  keepsakeId: string = DEFAULT_KEEPSAKE_ID
+): Promise<{ fileName: string; uploadId: string } | null> {
   try {
     const metaSnap = await getDoc(
-      doc(db, KEEPSAKES_COLLECTION, PRIMARY_DOC_ID, AUDIO_META_COLLECTION, AUDIO_META_DOC_ID)
+      doc(db, KEEPSAKES_COLLECTION, keepsakeId, AUDIO_META_COLLECTION, AUDIO_META_DOC_ID)
     );
     if (!metaSnap.exists()) return null;
     const meta = metaSnap.data() as Partial<CloudAudioMeta>;
@@ -258,5 +294,38 @@ export async function checkCloudAudioMeta(): Promise<{ fileName: string; uploadI
     };
   } catch {
     return null;
+  }
+}
+
+export async function deleteCustomAudioFromCloud(keepsakeId: string): Promise<void> {
+  try {
+    const metaRef = doc(
+      db,
+      KEEPSAKES_COLLECTION,
+      keepsakeId,
+      AUDIO_META_COLLECTION,
+      AUDIO_META_DOC_ID
+    );
+    const snap = await getDoc(metaRef);
+    if (snap.exists()) {
+      const meta = snap.data() as Partial<CloudAudioMeta>;
+      if (meta.uploadId && meta.chunkCount && meta.chunkCount > 0) {
+        const count = Math.min(meta.chunkCount, MAX_CHUNKS);
+        for (let i = 0; i < count; i += 1) {
+          void deleteDoc(
+            doc(
+              db,
+              KEEPSAKES_COLLECTION,
+              keepsakeId,
+              AUDIO_CHUNKS_COLLECTION,
+              `${meta.uploadId}_${i}`
+            )
+          ).catch(() => {});
+        }
+      }
+      await deleteDoc(metaRef).catch(() => {});
+    }
+  } catch {
+    // Best-effort cleanup
   }
 }

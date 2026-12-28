@@ -9,9 +9,10 @@ import {
 import { DEFAULT_BIRTHDAY_CONFIG } from '../data/defaultData';
 import { MemorySlide } from '../types/birthday';
 import { db, handleFirestoreError, OperationType } from './config';
+import { getCachedPhotos, setCachedPhotos } from '../utils/letterCache';
 
 const KEEPSAKES_COLLECTION = 'keepsakes';
-const PRIMARY_DOC_ID = 'primary';
+const DEFAULT_KEEPSAKE_ID = 'primary';
 const PHOTO_META_COLLECTION = 'photoMeta';
 const PHOTO_META_DOC_ID = 'current';
 const PHOTOS_COLLECTION = 'photos';
@@ -134,19 +135,20 @@ export async function ensurePhotoFitsCloudLimit(dataUrl: string): Promise<{
 }
 
 /**
- * Uploads a single compressed photo document to /keepsakes/primary/photos/{photoId}.
+ * Uploads a single compressed photo document under /keepsakes/{keepsakeId}/photos/{photoId}.
  */
 export async function uploadPhotoToCloud(
   ownerId: string,
   rawDataUrl: string,
-  preferredId?: string
+  preferredId?: string,
+  keepsakeId: string = DEFAULT_KEEPSAKE_ID
 ): Promise<{ photoId: string; dataUrl: string }> {
   const { dataUrl, mimeType } = await ensurePhotoFitsCloudLimit(rawDataUrl);
   const photoId = makeValidPhotoId(preferredId);
-  const photoPath = `${KEEPSAKES_COLLECTION}/${PRIMARY_DOC_ID}/${PHOTOS_COLLECTION}/${photoId}`;
+  const photoPath = `${KEEPSAKES_COLLECTION}/${keepsakeId}/${PHOTOS_COLLECTION}/${photoId}`;
 
   try {
-    await setDoc(doc(db, KEEPSAKES_COLLECTION, PRIMARY_DOC_ID, PHOTOS_COLLECTION, photoId), {
+    await setDoc(doc(db, KEEPSAKES_COLLECTION, keepsakeId, PHOTOS_COLLECTION, photoId), {
       ownerId,
       mimeType,
       dataUrl,
@@ -187,13 +189,14 @@ function toMetaItem(memory: MemorySlide): PhotoMetaItem | null {
 }
 
 /**
- * Saves the ordered slideshow manifest and cleans up any deleted cloud photo documents.
+ * Saves the ordered slideshow manifest for a specific letter ID and cleans up removed photos.
  */
 export async function savePhotoManifestToCloud(
   ownerId: string,
   memories: MemorySlide[],
   existsInCloud: boolean,
-  previousCloudIds: string[] = []
+  previousCloudIds: string[] = [],
+  keepsakeId: string = DEFAULT_KEEPSAKE_ID
 ): Promise<{ exists: boolean; cloudIds: string[] }> {
   const items: PhotoMetaItem[] = [];
   const nextCloudIds: string[] = [];
@@ -208,11 +211,11 @@ export async function savePhotoManifestToCloud(
     }
   }
 
-  const metaPath = `${KEEPSAKES_COLLECTION}/${PRIMARY_DOC_ID}/${PHOTO_META_COLLECTION}/${PHOTO_META_DOC_ID}`;
+  const metaPath = `${KEEPSAKES_COLLECTION}/${keepsakeId}/${PHOTO_META_COLLECTION}/${PHOTO_META_DOC_ID}`;
   const metaRef = doc(
     db,
     KEEPSAKES_COLLECTION,
-    PRIMARY_DOC_ID,
+    keepsakeId,
     PHOTO_META_COLLECTION,
     PHOTO_META_DOC_ID
   );
@@ -247,34 +250,40 @@ export async function savePhotoManifestToCloud(
     );
   }
 
-  // Best-effort cleanup for cloud photos that were deleted from the slideshow
+  // Best-effort cleanup for cloud photos deleted from this letter
   const activeSet = new Set(nextCloudIds);
   for (const oldId of previousCloudIds) {
     if (!activeSet.has(oldId) && VALID_ID_REGEX.test(oldId)) {
       void deleteDoc(
-        doc(db, KEEPSAKES_COLLECTION, PRIMARY_DOC_ID, PHOTOS_COLLECTION, oldId)
+        doc(db, KEEPSAKES_COLLECTION, keepsakeId, PHOTOS_COLLECTION, oldId)
       ).catch(() => {});
     }
   }
+
+  // Refresh local IndexedDB cache with the latest manifest and images
+  const cacheSignature = items.map((item) => `${item.kind}:${item.id}`).join('|');
+  void setCachedPhotos(keepsakeId, cacheSignature, memories.slice(0, MAX_CLOUD_PHOTOS), nextCloudIds);
 
   return { exists: true, cloudIds: nextCloudIds };
 }
 
 /**
  * Loads the published slideshow manifest and fetches every referenced cloud photo
- * by exact ID (no sign-in required for the receiver, no collection listing).
+ * for a specific unique letter ID (no sign-in required for receivers).
  */
-export async function loadCloudPhotos(): Promise<{
+export async function loadCloudPhotos(
+  keepsakeId: string = DEFAULT_KEEPSAKE_ID
+): Promise<{
   exists: boolean;
   memories: MemorySlide[] | null;
   cloudIds: string[];
 }> {
-  const metaPath = `${KEEPSAKES_COLLECTION}/${PRIMARY_DOC_ID}/${PHOTO_META_COLLECTION}/${PHOTO_META_DOC_ID}`;
+  const metaPath = `${KEEPSAKES_COLLECTION}/${keepsakeId}/${PHOTO_META_COLLECTION}/${PHOTO_META_DOC_ID}`;
   let meta: CloudPhotoMetaDoc | null = null;
 
   try {
     const snap = await getDoc(
-      doc(db, KEEPSAKES_COLLECTION, PRIMARY_DOC_ID, PHOTO_META_COLLECTION, PHOTO_META_DOC_ID)
+      doc(db, KEEPSAKES_COLLECTION, keepsakeId, PHOTO_META_COLLECTION, PHOTO_META_DOC_ID)
     );
     if (!snap.exists()) {
       return { exists: false, memories: null, cloudIds: [] };
@@ -289,6 +298,16 @@ export async function loadCloudPhotos(): Promise<{
   }
 
   const boundedItems = meta.items.slice(0, MAX_CLOUD_PHOTOS);
+  const cached = await getCachedPhotos(keepsakeId);
+  const cachedById = new Map<string, MemorySlide>();
+  if (cached && Array.isArray(cached.memories)) {
+    for (const mem of cached.memories) {
+      if (mem && typeof mem.id === 'string' && typeof mem.imageUrl === 'string') {
+        cachedById.set(mem.id, mem);
+      }
+    }
+  }
+
   const resolved = await Promise.all(
     boundedItems.map(async (item): Promise<{ slide: MemorySlide | null; cloudId?: string }> => {
       if (!item || typeof item.id !== 'string' || !VALID_ID_REGEX.test(item.id)) {
@@ -311,9 +330,25 @@ export async function loadCloudPhotos(): Promise<{
       }
 
       if (item.kind === 'cloud') {
+        // Reuse cached image bytes for this photo ID (saves 1 Firestore read per photo!)
+        const cachedSlide = cachedById.get(item.id);
+        if (cachedSlide && cachedSlide.imageUrl.startsWith('data:image/')) {
+          return {
+            cloudId: item.id,
+            slide: {
+              id: item.id,
+              imageUrl: cachedSlide.imageUrl,
+              title: typeof item.title === 'string' ? item.title : '',
+              date: typeof item.date === 'string' ? item.date : '',
+              location: typeof item.location === 'string' ? item.location : '',
+              caption: typeof item.caption === 'string' ? item.caption : '',
+            },
+          };
+        }
+
         try {
           const photoSnap = await getDoc(
-            doc(db, KEEPSAKES_COLLECTION, PRIMARY_DOC_ID, PHOTOS_COLLECTION, item.id)
+            doc(db, KEEPSAKES_COLLECTION, keepsakeId, PHOTOS_COLLECTION, item.id)
           );
           if (!photoSnap.exists()) return { slide: null };
           const data = photoSnap.data() as Partial<CloudPhotoDoc>;
@@ -349,17 +384,21 @@ export async function loadCloudPhotos(): Promise<{
     }
   }
 
+  const signature = boundedItems.map((item) => `${item?.kind || ''}:${item?.id || ''}`).join('|');
+  void setCachedPhotos(keepsakeId, signature, memories, cloudIds);
+
   return { exists: true, memories, cloudIds };
 }
 
 /**
  * One-time helper to upload any legacy localStorage data-URL photos already present
- * on the owner's browser so they immediately appear on the receiver's device too.
+ * on the owner's browser for a specific letter ID.
  */
 export async function syncLocalDataPhotosToCloud(
   ownerId: string,
   memories: MemorySlide[],
-  onProgress?: (uploaded: number, total: number) => void
+  onProgress?: (uploaded: number, total: number) => void,
+  keepsakeId: string = DEFAULT_KEEPSAKE_ID
 ): Promise<{ memories: MemorySlide[]; cloudIds: string[] }> {
   const limited = memories.slice(0, MAX_CLOUD_PHOTOS);
   const toUpload = limited.filter((m) => m.imageUrl.startsWith('data:'));
@@ -368,7 +407,12 @@ export async function syncLocalDataPhotosToCloud(
   const updated: MemorySlide[] = [];
   for (const memory of limited) {
     if (memory.imageUrl.startsWith('data:')) {
-      const { photoId, dataUrl } = await uploadPhotoToCloud(ownerId, memory.imageUrl, memory.id);
+      const { photoId, dataUrl } = await uploadPhotoToCloud(
+        ownerId,
+        memory.imageUrl,
+        memory.id,
+        keepsakeId
+      );
       done += 1;
       onProgress?.(done, toUpload.length);
       updated.push({
@@ -381,6 +425,37 @@ export async function syncLocalDataPhotosToCloud(
     }
   }
 
-  const saved = await savePhotoManifestToCloud(ownerId, updated, false, []);
+  const saved = await savePhotoManifestToCloud(ownerId, updated, false, [], keepsakeId);
   return { memories: updated, cloudIds: saved.cloudIds };
+}
+
+/**
+ * Best-effort cleanup of a deleted letter's manifest and uploaded photo docs.
+ */
+export async function deleteAllPhotosFromCloud(keepsakeId: string): Promise<void> {
+  try {
+    const metaRef = doc(
+      db,
+      KEEPSAKES_COLLECTION,
+      keepsakeId,
+      PHOTO_META_COLLECTION,
+      PHOTO_META_DOC_ID
+    );
+    const snap = await getDoc(metaRef);
+    if (snap.exists()) {
+      const meta = snap.data() as Partial<CloudPhotoMetaDoc>;
+      if (Array.isArray(meta.items)) {
+        for (const item of meta.items) {
+          if (item && item.kind === 'cloud' && typeof item.id === 'string' && VALID_ID_REGEX.test(item.id)) {
+            void deleteDoc(
+              doc(db, KEEPSAKES_COLLECTION, keepsakeId, PHOTOS_COLLECTION, item.id)
+            ).catch(() => {});
+          }
+        }
+      }
+      await deleteDoc(metaRef).catch(() => {});
+    }
+  } catch {
+    // Best-effort cleanup
+  }
 }

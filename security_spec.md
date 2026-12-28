@@ -26,3 +26,8 @@
 - `photoMeta.items` is bounded to `<= 20` slide descriptors with valid IDs, `kind in ['builtin', 'cloud']`, and bounded caption/date/title/location lengths.
 - `photos` documents are immutable after creation, enforce `mimeType` matching `^image/(jpeg|jpg|png|webp)$`, and cap `dataUrl` at `750000` chars matching `^data:image/(jpeg|jpg|png|webp);base64,.*`.
 
+## 4. Reusable Multi-Letter Index Invariants
+- `/ownerIndexes/{ownerUid}/letters/{letterId}` is strictly private to the verified owner (`isVerifiedOwner() && ownerUid == request.auth.uid && existing().ownerId == request.auth.uid`) for `get`, `list`, `create`, `update`, and `delete`.
+- Receivers opening `?letter=<keepsakeId>` can only `get` that exact greeting document and its associated media — they can never list or discover other people's greetings.
+
+

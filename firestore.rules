@@ -218,6 +218,39 @@ service cloud.firestore {
         && data.createdAt is timestamp;
     }
 
+    function ownerLetterAllowedKeys() {
+      return [
+        'ownerId',
+        'letterId',
+        'recipientName',
+        'birthdayDate',
+        'letterTitle',
+        'createdAt',
+        'updatedAt'
+      ];
+    }
+
+    function ownerLetterMutableKeys() {
+      return ['recipientName', 'birthdayDate', 'letterTitle', 'updatedAt'];
+    }
+
+    function isValidOwnerLetterIndex(data) {
+      return data.ownerId is string
+        && data.ownerId.size() >= 1
+        && data.ownerId.size() <= 128
+        && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.ownerId == request.auth.uid
+        && data.letterId is string
+        && data.letterId.size() >= 1
+        && data.letterId.size() <= 128
+        && data.letterId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.recipientName is string && data.recipientName.size() <= 80
+        && data.birthdayDate is string && data.birthdayDate.size() <= 60
+        && data.letterTitle is string && data.letterTitle.size() <= 140
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     match /keepsakes/{keepsakeId} {
       // Receiver can open the greeting link by exact ID without signing in (contains no PII).
       allow get: if isValidId(keepsakeId);
@@ -348,6 +381,49 @@ service cloud.firestore {
           && isValidId(photoId)
           && existing().ownerId == request.auth.uid;
       }
+    }
+
+    // Private owner-only index of every created birthday letter (never readable by receivers)
+    match /ownerIndexes/{ownerUid}/letters/{letterId} {
+      allow get: if isVerifiedOwner()
+        && isValidId(ownerUid)
+        && isValidId(letterId)
+        && ownerUid == request.auth.uid
+        && existing().ownerId == request.auth.uid;
+
+      allow list: if isVerifiedOwner()
+        && isValidId(ownerUid)
+        && ownerUid == request.auth.uid
+        && existing().ownerId == request.auth.uid;
+
+      allow create: if isVerifiedOwner()
+        && isValidId(ownerUid)
+        && isValidId(letterId)
+        && ownerUid == request.auth.uid
+        && isValidOwnerLetterIndex(incoming())
+        && incoming().letterId == letterId
+        && incoming().keys().hasAll(ownerLetterAllowedKeys())
+        && incoming().keys().hasOnly(ownerLetterAllowedKeys())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedOwner()
+        && isValidId(ownerUid)
+        && isValidId(letterId)
+        && ownerUid == request.auth.uid
+        && isValidOwnerLetterIndex(incoming())
+        && existing().ownerId == request.auth.uid
+        && incoming().ownerId == existing().ownerId
+        && incoming().letterId == existing().letterId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(ownerLetterMutableKeys());
+
+      allow delete: if isVerifiedOwner()
+        && isValidId(ownerUid)
+        && isValidId(letterId)
+        && ownerUid == request.auth.uid
+        && existing().ownerId == request.auth.uid;
     }
   }
 }
