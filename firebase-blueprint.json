@@ -1,0 +1,271 @@
+{
+  "entities": {
+    "Keepsake": {
+      "title": "Keepsake",
+      "description": "Publicly readable birthday greeting document (no PII) that can only be created, edited, or deleted by the verified owner.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the owner."
+        },
+        "recipientName": {
+          "type": "string",
+          "maxLength": 80,
+          "description": "First name or nickname of the birthday receiver."
+        },
+        "senderName": {
+          "type": "string",
+          "maxLength": 80,
+          "description": "Display name of the sender."
+        },
+        "birthdayDate": {
+          "type": "string",
+          "maxLength": 60,
+          "description": "Display date label for the birthday."
+        },
+        "turningAge": {
+          "type": "string",
+          "maxLength": 20,
+          "description": "Optional milestone age."
+        },
+        "letterTitle": {
+          "type": "string",
+          "maxLength": 140,
+          "description": "Display heading of the birthday letter."
+        },
+        "letterSalutation": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Opening greeting line."
+        },
+        "letterBody": {
+          "type": "string",
+          "maxLength": 10000,
+          "description": "Full text body of the personal birthday letter."
+        },
+        "letterSignOff": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Closing phrase before signature."
+        },
+        "secretWish": {
+          "type": "string",
+          "maxLength": 1000,
+          "description": "Optional postscript revealed after blowing out candles or tapping Read Postscript."
+        },
+        "selectedSongId": {
+          "type": "string",
+          "enum": [
+            "happy-birthday-piano",
+            "golden-hour",
+            "music-box",
+            "sunny-celebration",
+            "custom"
+          ],
+          "description": "Selected background music preset ID."
+        },
+        "slideshowIntervalSec": {
+          "type": "number",
+          "description": "Seconds between background photo transitions (3 to 30)."
+        },
+        "animationTheme": {
+          "type": "string",
+          "enum": ["confetti", "lanterns", "starlight", "minimal"],
+          "description": "Ambient background particle animation mood."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the keepsake was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the keepsake was last updated."
+        }
+      },
+      "required": [
+        "ownerId",
+        "recipientName",
+        "senderName",
+        "birthdayDate",
+        "turningAge",
+        "letterTitle",
+        "letterSalutation",
+        "letterBody",
+        "letterSignOff",
+        "secretWish",
+        "selectedSongId",
+        "slideshowIntervalSec",
+        "animationTheme",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AudioMeta": {
+      "title": "AudioMeta",
+      "description": "Metadata describing the owner's uploaded custom background song.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "uploadId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "fileName": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "mimeType": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "chunkCount": {
+          "type": "number"
+        },
+        "totalSize": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "uploadId",
+        "fileName",
+        "mimeType",
+        "chunkCount",
+        "totalSize",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AudioChunk": {
+      "title": "AudioChunk",
+      "description": "Base64-encoded chunk of the uploaded custom background song (max 300KB).",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "uploadId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "index": {
+          "type": "number"
+        },
+        "data": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "uploadId", "index", "data", "createdAt"]
+    },
+    "PhotoMeta": {
+      "title": "PhotoMeta",
+      "description": "Ordered manifest of slideshow photos (built-in keys and uploaded cloud photo IDs).",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "items": {
+          "type": "array",
+          "description": "Ordered list of up to 20 slide descriptors ({ id, kind, title, date, location, caption })."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "items", "createdAt", "updatedAt"]
+    },
+    "PhotoDoc": {
+      "title": "PhotoDoc",
+      "description": "Compressed uploaded slideshow photo stored as a single JPEG/PNG/WebP data URL (max 750KB).",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "mimeType": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "pattern": "^image/(jpeg|jpg|png|webp)$"
+        },
+        "dataUrl": {
+          "type": "string",
+          "minLength": 20,
+          "maxLength": 750000,
+          "pattern": "^data:image/(jpeg|jpg|png|webp);base64,.*"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "mimeType", "dataUrl", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/keepsakes/{keepsakeId}": {
+      "schema": { "$ref": "#/entities/Keepsake" },
+      "description": "Single-document read by ID allowed without sign-in so the receiver can view the greeting; listing disabled; writes strictly limited to the verified owner."
+    },
+    "/keepsakes/{keepsakeId}/audioMeta/{metaId}": {
+      "schema": { "$ref": "#/entities/AudioMeta" },
+      "description": "Metadata for the custom uploaded background song; readable by exact ID; writes strictly limited to the verified owner."
+    },
+    "/keepsakes/{keepsakeId}/audioChunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/AudioChunk" },
+      "description": "Ordered base64 chunks of the custom background song; readable by exact ID; writes strictly limited to the verified owner."
+    },
+    "/keepsakes/{keepsakeId}/photoMeta/{metaId}": {
+      "schema": { "$ref": "#/entities/PhotoMeta" },
+      "description": "Ordered manifest of slideshow photos; readable by exact ID; writes strictly limited to the verified owner."
+    },
+    "/keepsakes/{keepsakeId}/photos/{photoId}": {
+      "schema": { "$ref": "#/entities/PhotoDoc" },
+      "description": "Compressed uploaded slideshow photo data URLs; readable by exact ID; writes strictly limited to the verified owner."
+    }
+  }
+}

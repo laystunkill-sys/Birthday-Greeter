@@ -1,0 +1,353 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedOwner() {
+      return isSignedIn()
+        && request.auth.token.email_verified == true
+        && request.auth.token.email == 'laystunkill@gmail.com';
+    }
+
+    function keepsakeAllowedKeys() {
+      return [
+        'ownerId',
+        'recipientName',
+        'senderName',
+        'birthdayDate',
+        'turningAge',
+        'letterTitle',
+        'letterSalutation',
+        'letterBody',
+        'letterSignOff',
+        'secretWish',
+        'selectedSongId',
+        'slideshowIntervalSec',
+        'animationTheme',
+        'createdAt',
+        'updatedAt'
+      ];
+    }
+
+    function keepsakeMutableKeys() {
+      return [
+        'recipientName',
+        'senderName',
+        'birthdayDate',
+        'turningAge',
+        'letterTitle',
+        'letterSalutation',
+        'letterBody',
+        'letterSignOff',
+        'secretWish',
+        'selectedSongId',
+        'slideshowIntervalSec',
+        'animationTheme',
+        'updatedAt'
+      ];
+    }
+
+    function isValidKeepsake(data) {
+      return data.ownerId is string
+        && data.ownerId.size() >= 1
+        && data.ownerId.size() <= 128
+        && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.ownerId == request.auth.uid
+        && data.recipientName is string && data.recipientName.size() <= 80
+        && data.senderName is string && data.senderName.size() <= 80
+        && data.birthdayDate is string && data.birthdayDate.size() <= 60
+        && data.turningAge is string && data.turningAge.size() <= 20
+        && data.letterTitle is string && data.letterTitle.size() <= 140
+        && data.letterSalutation is string && data.letterSalutation.size() <= 120
+        && data.letterBody is string && data.letterBody.size() <= 10000
+        && data.letterSignOff is string && data.letterSignOff.size() <= 120
+        && data.secretWish is string && data.secretWish.size() <= 1000
+        && data.selectedSongId is string
+        && data.selectedSongId in [
+          'happy-birthday-piano',
+          'golden-hour',
+          'music-box',
+          'sunny-celebration',
+          'custom'
+        ]
+        && data.slideshowIntervalSec is int
+        && data.slideshowIntervalSec >= 3
+        && data.slideshowIntervalSec <= 30
+        && data.animationTheme is string
+        && data.animationTheme in ['confetti', 'lanterns', 'starlight', 'minimal']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function audioMetaAllowedKeys() {
+      return [
+        'ownerId',
+        'uploadId',
+        'fileName',
+        'mimeType',
+        'chunkCount',
+        'totalSize',
+        'createdAt',
+        'updatedAt'
+      ];
+    }
+
+    function audioMetaMutableKeys() {
+      return [
+        'uploadId',
+        'fileName',
+        'mimeType',
+        'chunkCount',
+        'totalSize',
+        'updatedAt'
+      ];
+    }
+
+    function isValidAudioMeta(data) {
+      return data.ownerId is string
+        && data.ownerId.size() >= 1
+        && data.ownerId.size() <= 128
+        && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.ownerId == request.auth.uid
+        && data.uploadId is string
+        && data.uploadId.size() >= 1
+        && data.uploadId.size() <= 64
+        && data.uploadId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.fileName is string && data.fileName.size() <= 160
+        && data.mimeType is string && data.mimeType.size() <= 80 && data.mimeType.matches('^audio/.*')
+        && data.chunkCount is int && data.chunkCount >= 1 && data.chunkCount <= 28
+        && data.totalSize is int && data.totalSize >= 1 && data.totalSize <= 5500000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function audioChunkAllowedKeys() {
+      return ['ownerId', 'uploadId', 'index', 'data', 'createdAt'];
+    }
+
+    function isValidAudioChunk(data) {
+      return data.ownerId is string
+        && data.ownerId.size() >= 1
+        && data.ownerId.size() <= 128
+        && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.ownerId == request.auth.uid
+        && data.uploadId is string
+        && data.uploadId.size() >= 1
+        && data.uploadId.size() <= 64
+        && data.uploadId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.index is int && data.index >= 0 && data.index < 28
+        && data.data is string && data.data.size() >= 1 && data.data.size() <= 300000
+        && data.createdAt is timestamp;
+    }
+
+    function photoMetaAllowedKeys() {
+      return ['ownerId', 'items', 'createdAt', 'updatedAt'];
+    }
+
+    function photoMetaMutableKeys() {
+      return ['items', 'updatedAt'];
+    }
+
+    function isValidPhotoMetaItem(item) {
+      return item is map
+        && item.keys().hasAll(['id', 'kind', 'title', 'date', 'location', 'caption'])
+        && item.keys().hasOnly(['id', 'kind', 'title', 'date', 'location', 'caption'])
+        && item.id is string
+        && item.id.size() >= 1
+        && item.id.size() <= 128
+        && item.id.matches('^[a-zA-Z0-9_\\-]+$')
+        && item.kind is string
+        && item.kind in ['builtin', 'cloud']
+        && item.title is string && item.title.size() <= 140
+        && item.date is string && item.date.size() <= 60
+        && item.location is string && item.location.size() <= 120
+        && item.caption is string && item.caption.size() <= 500;
+    }
+
+    function isValidPhotoMeta(data) {
+      return data.ownerId is string
+        && data.ownerId.size() >= 1
+        && data.ownerId.size() <= 128
+        && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.ownerId == request.auth.uid
+        && data.items is list
+        && data.items.size() <= 20
+        && (data.items.size() == 0 || isValidPhotoMetaItem(data.items[0]))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function photoDocAllowedKeys() {
+      return ['ownerId', 'mimeType', 'dataUrl', 'createdAt'];
+    }
+
+    function isValidPhotoDoc(data) {
+      return data.ownerId is string
+        && data.ownerId.size() >= 1
+        && data.ownerId.size() <= 128
+        && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.ownerId == request.auth.uid
+        && data.mimeType is string
+        && data.mimeType.size() >= 1
+        && data.mimeType.size() <= 40
+        && data.mimeType.matches('^image/(jpeg|jpg|png|webp)$')
+        && data.dataUrl is string
+        && data.dataUrl.size() >= 20
+        && data.dataUrl.size() <= 750000
+        && data.dataUrl.matches('^data:image/(jpeg|jpg|png|webp);base64,.*')
+        && data.createdAt is timestamp;
+    }
+
+    match /keepsakes/{keepsakeId} {
+      // Receiver can open the greeting link by exact ID without signing in (contains no PII).
+      allow get: if isValidId(keepsakeId);
+
+      // Block collection listing/scraping completely.
+      allow list: if false;
+
+      // Only the verified owner may create, edit, or delete the greeting.
+      allow create: if isVerifiedOwner()
+        && isValidId(keepsakeId)
+        && isValidKeepsake(incoming())
+        && incoming().keys().hasAll(keepsakeAllowedKeys())
+        && incoming().keys().hasOnly(keepsakeAllowedKeys())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedOwner()
+        && isValidId(keepsakeId)
+        && isValidKeepsake(incoming())
+        && existing().ownerId == request.auth.uid
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(keepsakeMutableKeys());
+
+      allow delete: if isVerifiedOwner()
+        && isValidId(keepsakeId)
+        && existing().ownerId == request.auth.uid;
+
+      // Subcollection: uploaded custom background song metadata
+      match /audioMeta/{metaId} {
+        allow get: if isValidId(keepsakeId) && isValidId(metaId);
+        allow list: if false;
+
+        allow create: if isVerifiedOwner()
+          && isValidId(keepsakeId)
+          && isValidId(metaId)
+          && isValidAudioMeta(incoming())
+          && incoming().keys().hasAll(audioMetaAllowedKeys())
+          && incoming().keys().hasOnly(audioMetaAllowedKeys())
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+
+        allow update: if isVerifiedOwner()
+          && isValidId(keepsakeId)
+          && isValidId(metaId)
+          && isValidAudioMeta(incoming())
+          && existing().ownerId == request.auth.uid
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(audioMetaMutableKeys());
+
+        allow delete: if isVerifiedOwner()
+          && isValidId(keepsakeId)
+          && isValidId(metaId)
+          && existing().ownerId == request.auth.uid;
+      }
+
+      // Subcollection: ordered chunks of the uploaded background song
+      match /audioChunks/{chunkId} {
+        allow get: if isValidId(keepsakeId) && isValidId(chunkId);
+        allow list: if false;
+
+        allow create: if isVerifiedOwner()
+          && isValidId(keepsakeId)
+          && isValidId(chunkId)
+          && isValidAudioChunk(incoming())
+          && incoming().keys().hasAll(audioChunkAllowedKeys())
+          && incoming().keys().hasOnly(audioChunkAllowedKeys())
+          && incoming().createdAt == request.time;
+
+        allow update: if false;
+
+        allow delete: if isVerifiedOwner()
+          && isValidId(keepsakeId)
+          && isValidId(chunkId)
+          && existing().ownerId == request.auth.uid;
+      }
+
+      // Subcollection: ordered manifest of slideshow photos (built-in & uploaded)
+      match /photoMeta/{metaId} {
+        allow get: if isValidId(keepsakeId) && isValidId(metaId);
+        allow list: if false;
+
+        allow create: if isVerifiedOwner()
+          && isValidId(keepsakeId)
+          && isValidId(metaId)
+          && isValidPhotoMeta(incoming())
+          && incoming().keys().hasAll(photoMetaAllowedKeys())
+          && incoming().keys().hasOnly(photoMetaAllowedKeys())
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+
+        allow update: if isVerifiedOwner()
+          && isValidId(keepsakeId)
+          && isValidId(metaId)
+          && isValidPhotoMeta(incoming())
+          && existing().ownerId == request.auth.uid
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(photoMetaMutableKeys());
+
+        allow delete: if isVerifiedOwner()
+          && isValidId(keepsakeId)
+          && isValidId(metaId)
+          && existing().ownerId == request.auth.uid;
+      }
+
+      // Subcollection: compressed uploaded slideshow photos (max 750KB data URL per doc)
+      match /photos/{photoId} {
+        allow get: if isValidId(keepsakeId) && isValidId(photoId);
+        allow list: if false;
+
+        allow create: if isVerifiedOwner()
+          && isValidId(keepsakeId)
+          && isValidId(photoId)
+          && isValidPhotoDoc(incoming())
+          && incoming().keys().hasAll(photoDocAllowedKeys())
+          && incoming().keys().hasOnly(photoDocAllowedKeys())
+          && incoming().createdAt == request.time;
+
+        allow update: if false;
+
+        allow delete: if isVerifiedOwner()
+          && isValidId(keepsakeId)
+          && isValidId(photoId)
+          && existing().ownerId == request.auth.uid;
+      }
+    }
+  }
+}

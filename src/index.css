@@ -1,0 +1,219 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --font-display: 'Fraunces', Georgia, 'Times New Roman', serif;
+    --font-sans: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    font-family: var(--font-sans);
+    background-color: #161412;
+    color: #181614;
+    overflow: hidden;
+  }
+
+  h1,
+  h2,
+  h3,
+  .font-display {
+    font-family: var(--font-display);
+  }
+}
+
+.font-display {
+  font-family: var(--font-display);
+}
+
+.font-sans {
+  font-family: var(--font-sans);
+}
+
+/* Soft slow Ken Burns motion for background photo slideshow */
+@keyframes backdropKenBurns {
+  0% {
+    transform: scale(1) translate3d(0%, 0%, 0);
+  }
+  100% {
+    transform: scale(1.09) translate3d(-1.4%, -0.8%, 0);
+  }
+}
+
+.animate-backdrop-zoom {
+  animation: backdropKenBurns 12s cubic-bezier(0.25, 0.46, 0.45, 0.94) forwards;
+  will-change: transform;
+}
+
+/* Arriving envelope gliding in softly from below-right */
+@keyframes envelopeArrive {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 68vh, 0) rotate(-7deg) scale(0.84);
+  }
+  65% {
+    opacity: 1;
+    transform: translate3d(0, -10px, 0) rotate(1.2deg) scale(1.02);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) rotate(0deg) scale(1);
+  }
+}
+
+.animate-envelope-arrive {
+  animation: envelopeArrive 1.05s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  will-change: transform, opacity;
+}
+
+/* Gentle idle breathing before opening */
+@keyframes subtleFloat {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0);
+  }
+  50% {
+    transform: translate3d(0, -5px, 0);
+  }
+}
+
+.animate-subtle-float {
+  animation: subtleFloat 3s ease-in-out infinite;
+}
+
+/* Wax seal lift & dissolve */
+@keyframes sealRelease {
+  0% {
+    opacity: 1;
+    transform: translate(-50%, -50%) scale(1);
+  }
+  45% {
+    opacity: 0.9;
+    transform: translate(-50%, -54%) scale(1.09);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(-50%, -62%) scale(0.82);
+  }
+}
+
+.animate-seal-release {
+  animation: sealRelease 0.55s cubic-bezier(0.4, 0, 0.2, 1) forwards;
+}
+
+/* Letter rising gracefully out of the envelope pocket */
+@keyframes letterRevealUp {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 36px, 0) scale(0.95);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+.animate-letter-reveal {
+  animation: letterRevealUp 0.9s cubic-bezier(0.16, 1, 0.3, 1) both;
+  will-change: transform, opacity;
+}
+
+/* Subtle fade-in */
+@keyframes gentleFadeIn {
+  0% {
+    opacity: 0;
+  }
+  100% {
+    opacity: 1;
+  }
+}
+
+.animate-gentle-fade {
+  animation: gentleFadeIn 0.65s ease-out both;
+}
+
+/* Refined quiet scrollbar inside the open letter sheet */
+.letter-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(24, 22, 20, 0.16) transparent;
+}
+
+.letter-scroll::-webkit-scrollbar {
+  width: 5px;
+}
+
+.letter-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.letter-scroll::-webkit-scrollbar-thumb {
+  background-color: rgba(24, 22, 20, 0.16);
+  border-radius: 9999px;
+}
+
+.perspective-envelope {
+  perspective: 1200px;
+}
+
+.preserve-3d {
+  transform-style: preserve-3d;
+}
+
+/* Candle flame gentle organic flicker */
+@keyframes candleFlicker {
+  0%,
+  100% {
+    transform: scale(1, 1) rotate(-1.6deg);
+    opacity: 0.96;
+  }
+  25% {
+    transform: scale(0.95, 1.07) rotate(1.4deg);
+    opacity: 1;
+  }
+  50% {
+    transform: scale(1.04, 0.96) rotate(-1deg);
+    opacity: 0.92;
+  }
+  75% {
+    transform: scale(0.98, 1.05) rotate(1.8deg);
+    opacity: 1;
+  }
+}
+
+.animate-flame {
+  transform-origin: bottom center;
+  animation: candleFlicker 1.9s ease-in-out infinite;
+}
+
+/* Rising wisp of smoke when a candle is blown out */
+@keyframes smokeWisp {
+  0% {
+    transform: translate3d(0, 0, 0) scale(0.75);
+    opacity: 0.72;
+  }
+  100% {
+    transform: translate3d(8px, -36px, 0) scale(1.9);
+    opacity: 0;
+  }
+}
+
+.animate-smoke-wisp {
+  animation: smokeWisp 1.9s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-backdrop-zoom,
+  .animate-envelope-arrive,
+  .animate-subtle-float,
+  .animate-seal-release,
+  .animate-letter-reveal,
+  .animate-gentle-fade,
+  .animate-flame,
+  .animate-smoke-wisp {
+    animation: none !important;
+  }
+}
